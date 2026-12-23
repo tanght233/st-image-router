@@ -27,7 +27,7 @@ SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面
 
 1. 将本目录上传到 GitHub 仓库，仓库根目录必须直接包含 `manifest.json`（即本目录内容，不要再套一层文件夹）。
 2. 在 SillyTavern 打开 **Extensions / 扩展** → **Install Extension / 安装扩展**，填入仓库地址：
-   `https://github.com/<你的用户名>/st-image-router`
+   `https://github.com/tanght233/st-image-router`
 3. 刷新酒馆页面。浏览器控制台出现 `[st-image-router] imgthink 提示词适配器已加载` 即加载成功。
 
 > 插件无需构建，克隆/下载后即可被 SillyTavern 加载。
