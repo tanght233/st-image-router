@@ -15,6 +15,7 @@ import {
     ensureUniquePendingTokens,
     PENDING_PLACEHOLDER_PATTERN,
     replacePendingPlaceholders,
+    replaceBlockPrompt,
     normalizeRuleSet,
     serializeRuleSet,
     parseImportedRuleSet,
@@ -293,6 +294,32 @@ test('English rules reject Chinese tag output; Qwen poster text exception still 
     const posterPrompt = 'A minimal exhibition poster displaying the text 新品发布会 in bold red typography.';
     assert.equal(validateGeneratedPrompt(posterPrompt, qwenRule).ok, true);
     assert.equal(validateGeneratedPrompt(posterPrompt, kreaRule).ok, false);
+});
+
+test('replaceBlockPrompt updates only the chosen block final prompt after </imgthink>', () => {
+    const make = (id, prompt) => [
+        '<image>',
+        '<imgthink>',
+        `主体: 画面${id}`,
+        '画风判断: 二次元动漫 / 日系赛璐璐',
+        '示例占位 image###说明文字### 仅在思考块内',
+        '</imgthink>',
+        `image###${prompt}###`,
+        '</image>',
+    ].join('\n');
+    const message = `前文\n${make(1, 'first old prompt, 1girl')}\n${make(2, '杰作，中文旧标签')}\n后文`;
+    const replaced = replaceBlockPrompt(message, 1, 'masterpiece, best quality, anime style, 1girl, solo');
+    assert.equal(replaced.changed, true);
+    assert.ok(replaced.text.includes('image###masterpiece, best quality, anime style, 1girl, solo###'));
+    assert.ok(!replaced.text.includes('杰作，中文旧标签'));
+    assert.ok(replaced.text.includes('first old prompt, 1girl'), 'other block untouched');
+    assert.ok(replaced.text.includes('示例占位 image###说明文字### 仅在思考块内'), 'imgthink body untouched');
+    assert.ok(replaced.text.includes('前文') && replaced.text.includes('后文'));
+    const blocks = parseImageBlocks(replaced.text);
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[1].originalPrompt, 'masterpiece, best quality, anime style, 1girl, solo');
+    assert.equal(replaceBlockPrompt(message, 9, 'x').changed, false);
+    assert.equal(replaceBlockPrompt(message, 0, '   ').changed, false);
 });
 
 test('OpenAI content extraction and cache keys behave correctly', () => {

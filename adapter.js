@@ -429,10 +429,12 @@ export function parseImageBlocks(messageText) {
         const inner = match[1];
         const thinkMatch = inner.match(/<imgthink\b[^>]*>([\s\S]*?)<\/imgthink>/i);
         if (!thinkMatch) continue;
+        const thinkClose = inner.match(/<\/imgthink\s*>/i);
+        const tail = thinkClose ? inner.slice(thinkClose.index + thinkClose[0].length) : inner;
         const regexTag = inner.match(/<regex\b[^>]*>([\s\S]*?)<\/regex>/i);
         const regexLine = inner.match(/(?:^|\n)\s*regex\s*[:：]\s*([^\n]+)/i);
         const placeholder = getBlockPendingPlaceholder(inner);
-        const promptMatch = inner.match(/image###([\s\S]*?)###/i);
+        const promptMatch = tail.match(/image###([\s\S]*?)###/i);
         const hasPlaceholder = Boolean(placeholder);
         blocks.push({
             index: index++,
@@ -486,6 +488,39 @@ export function replacePendingPlaceholders(messageText, promptByBlockIndex) {
         return full;
     });
     return { text: output, replaced, kept };
+}
+
+/**
+ * Replace the final prompt inside one already-processed imgthink block
+ * (`image###...###` after `</imgthink>`) without touching other blocks or the
+ * imgthink fields. Used when a manual routed generation has to re-run the LLM
+ * because the stored prompt no longer satisfies the matched rule.
+ */
+export function replaceBlockPrompt(messageText, blockIndex, newPrompt) {
+    const text = String(messageText ?? '');
+    const block = parseImageBlocks(text).find((entry) => entry.index === Number(blockIndex));
+    if (!block) return { text, changed: false };
+    const prompt = sanitizePromptForTag(newPrompt);
+    if (!prompt) return { text, changed: false };
+    const full = text.slice(block.start, block.end);
+    const innerPos = full.indexOf(block.inner);
+    if (innerPos < 0) return { text, changed: false };
+    const inner = block.inner;
+    const thinkClose = inner.match(/<\/imgthink\s*>/i);
+    if (!thinkClose) return { text, changed: false };
+    const tailStart = thinkClose.index + thinkClose[0].length;
+    const tail = inner.slice(tailStart);
+    const promptMatch = tail.match(/image###([\s\S]*?)###/i);
+    if (!promptMatch || promptMatch.index === undefined) return { text, changed: false };
+    const newTail = tail.slice(0, promptMatch.index)
+        + `image###${prompt}###`
+        + tail.slice(promptMatch.index + promptMatch[0].length);
+    const newInner = inner.slice(0, tailStart) + newTail;
+    const newFull = full.slice(0, innerPos) + newInner + full.slice(innerPos + inner.length);
+    return {
+        text: text.slice(0, block.start) + newFull + text.slice(block.end),
+        changed: newFull !== full,
+    };
 }
 
 export function buildLlmMessages({ rule, imgthink }) {

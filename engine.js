@@ -23,6 +23,7 @@ import {
     buildLlmMessages,
     cleanLlmOutput,
     validateGeneratedPrompt,
+    replaceBlockPrompt,
     extractOpenAiContent,
     makeCacheKey,
     replacePendingPlaceholders,
@@ -32,7 +33,7 @@ import {
     appendAdapterLog,
     hashText,
 } from './adapter.js';
-import { registerPendingRoute, getPendingRoutes } from './interceptor.js';
+import { registerPendingRoute, getPendingRoutes, canonicalizePromptForMatch } from './interceptor.js';
 import { resolveTargetModel } from './workflow.js';
 
 const promptCache = new Map();
@@ -672,6 +673,265 @@ export async function processMessage(messageId, options = {}) {
         return summary;
     } finally {
         inFlightMessages.delete(scopeKey);
+        scheduleRouteRegenSync(180);
+    }
+}
+
+const ROUTE_REGEN_CLASS = 'sir-route-regen';
+const routeRegenBusy = new Set();
+let routeRegenSyncTimer = null;
+let routeRegenObserver = null;
+
+function getMesIdFromElement(element) {
+    try {
+        const mesEl = element?.closest?.('.mes');
+        const raw = mesEl?.getAttribute?.('mesid') ?? mesEl?.dataset?.mesid;
+        const id = Number(raw);
+        return Number.isInteger(id) && id >= 0 ? id : -1;
+    } catch {
+        return -1;
+    }
+}
+
+function findBlockForNativeButton(blocks, nativeBtn, position) {
+    const link = canonicalizePromptForMatch(nativeBtn?.dataset?.link || nativeBtn?.dataset?.imageTag || '');
+    if (link) {
+        for (const block of blocks) {
+            if (block.hasPlaceholder) {
+                const token = canonicalizePromptForMatch(block.pendingToken);
+                if (link.includes('SIR_IMGTHINK_PENDING') && token && link.includes(token)) return block;
+            } else {
+                const finalPrompt = canonicalizePromptForMatch(block.originalPrompt);
+                if (finalPrompt && (link === finalPrompt || link.includes(finalPrompt))) return block;
+            }
+        }
+    }
+    return blocks[position] || null;
+}
+
+function routeRegenTitle(block) {
+    return block.hasPlaceholder
+        ? '尚未改写：点击后先按规则调用 LLM 改写，再路由到目标模型生图'
+        : '复用已改写的最终提示词，按规则路由到目标模型生图（不调用 LLM；旧提示词不适用当前规则时才会重新改写）';
+}
+
+/**
+ * Add a "路由生图" companion button right after every native st-chatu8 image
+ * button. Processed blocks reuse their stored final prompt (no extra LLM
+ * call); pending/invalid blocks fall back to the normal LLM rewrite flow.
+ */
+export function syncRouteRegenButtons(ctxOverride = null) {
+    if (typeof document === 'undefined') return 0;
+    const ctx = ctxOverride || getCtx();
+    const root = document.getElementById('chat') || document;
+    const cfg = normalizeAdapterSettings(ctx?.extensionSettings?.[SETTINGS_KEY] || {});
+    if (!ctx || !cfg.enabled) {
+        root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`).forEach((btn) => btn.remove());
+        return 0;
+    }
+    root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`).forEach((btn) => {
+        const prev = btn.previousElementSibling;
+        if (!prev || !prev.classList?.contains('image-tag-button') || prev.closest('.mes') !== btn.closest('.mes')) {
+            btn.remove();
+        }
+    });
+    let count = 0;
+    for (const mesEl of root.querySelectorAll('.mes')) {
+        const messageId = getMesIdFromElement(mesEl);
+        if (messageId < 0) continue;
+        const message = ctx.chat?.[messageId];
+        if (!message || message.is_user || message.is_system || typeof message.mes !== 'string') continue;
+        const blocks = parseImageBlocks(message.mes);
+        if (!blocks.length) continue;
+        const textEl = mesEl.querySelector('.mes_text') || mesEl;
+        const nativeButtons = Array.from(textEl.querySelectorAll('button.image-tag-button'));
+        nativeButtons.forEach((nativeBtn, position) => {
+            const block = findBlockForNativeButton(blocks, nativeBtn, position);
+            if (!block) return;
+            const sibling = nativeBtn.nextElementSibling;
+            if (sibling?.classList?.contains(ROUTE_REGEN_CLASS)) {
+                sibling.dataset.sirBlockIndex = String(block.index);
+                sibling.dataset.sirMode = block.hasPlaceholder ? 'pending' : 'reuse';
+                sibling.title = routeRegenTitle(block);
+                return;
+            }
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = ROUTE_REGEN_CLASS;
+            btn.textContent = '路由生图';
+            btn.dataset.sirMessageId = String(messageId);
+            btn.dataset.sirBlockIndex = String(block.index);
+            btn.dataset.sirMode = block.hasPlaceholder ? 'pending' : 'reuse';
+            btn.title = routeRegenTitle(block);
+            btn.style.cssText = 'margin-left:6px;padding:2px 8px;border-radius:6px;cursor:pointer;font-size:inherit;line-height:inherit;';
+            btn.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                handleRouteRegenClick(messageId, block.index, nativeBtn, btn).catch((error) => {
+                    console.warn('[st-image-router] 手动路由按钮异常：', error);
+                });
+            });
+            nativeBtn.insertAdjacentElement('afterend', btn);
+            count += 1;
+        });
+    }
+    return count;
+}
+
+function scheduleRouteRegenSync(delay = 140) {
+    if (typeof document === 'undefined') return;
+    if (routeRegenSyncTimer) clearTimeout(routeRegenSyncTimer);
+    routeRegenSyncTimer = setTimeout(() => {
+        routeRegenSyncTimer = null;
+        try { syncRouteRegenButtons(); } catch (error) { console.warn('[st-image-router] 同步路由生图按钮失败：', error); }
+    }, delay);
+}
+
+async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
+    const ctx = getCtx();
+    if (!ctx) {
+        toast('error', 'SillyTavern 上下文不可用');
+        return;
+    }
+    const cfg = normalizeAdapterSettings(ctx.extensionSettings?.[SETTINGS_KEY] || {});
+    if (!cfg.enabled) {
+        toast('warning', 'imgthink 适配器未启用');
+        return;
+    }
+    const busyKey = `${messageId}:${blockIndex}`;
+    if (routeRegenBusy.has(busyKey)) return;
+    const message = ctx.chat?.[messageId];
+    if (!message || typeof message.mes !== 'string') {
+        toast('error', '找不到对应消息');
+        return;
+    }
+    const block = parseImageBlocks(message.mes).find((entry) => entry.index === blockIndex);
+    if (!block) {
+        toast('error', '找不到该生图块，请刷新页面后重试');
+        return;
+    }
+
+    if (block.hasPlaceholder) {
+        toast('info', 'imgthink 适配器：该块尚未改写，正在调用 LLM 改写并按规则生图…');
+        await processMessage(messageId, { force: true, ctxOverride: ctx });
+        scheduleRouteRegenSync();
+        return;
+    }
+
+    const style = extractStyleText(block.imgthink, cfg.matchFields);
+    if (!style.text) {
+        toast('error', `imgthink 中没有找到匹配字段：${cfg.matchFields.join('、') || '（整段）'}`);
+        return;
+    }
+    const matched = matchRules(cfg.rules, style.text);
+    if (!matched) {
+        toast('error', '该图未命中任何启用规则，无法路由');
+        log(ctx, { messageId, blockIndex, stage: 'manual-route', status: 'error', message: '手动路由：未命中任何启用规则' });
+        return;
+    }
+    const rule = matched.rule;
+    routeRegenBusy.add(busyKey);
+    const originalLabel = ownBtn.textContent;
+    try {
+        let prompt = String(block.originalPrompt || '').trim();
+        let reused = true;
+        const validation = validateGeneratedPrompt(prompt, rule);
+        if (!validation.ok) {
+            reused = false;
+            ownBtn.disabled = true;
+            ownBtn.textContent = '改写中…';
+            const { profile } = getProfile(ctx, cfg.llm.profile);
+            log(ctx, {
+                messageId,
+                blockIndex: block.index,
+                stage: 'manual-route',
+                status: 'info',
+                ruleName: rule.name,
+                targetProfile: rule.targetProfile,
+                message: `手动路由：已存提示词不适用当前规则（${validation.error}），重新调用 LLM 改写`,
+            });
+            const generated = await generatePromptForRule({
+                rule,
+                imgthink: block.imgthink,
+                profile,
+                settings: cfg,
+                fetchImpl: globalThis.fetch,
+                useCache: false,
+            });
+            prompt = generated.prompt;
+            const replaced = replaceBlockPrompt(message.mes, block.index, prompt);
+            if (replaced.changed) {
+                message.mes = replaced.text;
+                try {
+                    const sid = Number(message.swipe_id ?? 0);
+                    if (Array.isArray(message.swipes) && sid >= 0 && sid < message.swipes.length) {
+                        message.swipes[sid] = message.mes;
+                    }
+                } catch { /* ignore */ }
+                try {
+                    if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+                    else if (typeof ctx.saveChatConditional === 'function') await ctx.saveChatConditional();
+                } catch (error) {
+                    console.warn('[st-image-router] 手动路由改写后保存聊天失败：', error);
+                }
+            }
+        }
+        const stSettings = ctx.extensionSettings?.['st-chatu8'];
+        const model = resolveTargetModel(stSettings, rule.targetProfile);
+        if (!model) throw new Error(`目标档案「${rule.targetProfile}」未配置可解析的模型`);
+        if (!nativeBtn?.isConnected) throw new Error('对应的本体生图按钮已不在页面中，请刷新后重试');
+        registerPendingRoute({
+            prompt,
+            targetProfile: rule.targetProfile,
+            model,
+            ruleId: rule.id,
+            ruleName: rule.name,
+            matchedBy: matched.matchedBy,
+            token: matched.token,
+            messageId,
+            blockIndex: block.index,
+            chatId: String(ctx.chatId || ''),
+        });
+        nativeBtn.dataset.link = prompt;
+        nativeBtn.dataset.imageTag = prompt;
+        nativeBtn.dataset.sirRule = rule.id;
+        nativeBtn.disabled = false;
+        delete nativeBtn.dataset.sirRewriting;
+        nativeBtn.click();
+        log(ctx, {
+            messageId,
+            blockIndex: block.index,
+            stage: 'manual-route',
+            status: 'success',
+            ruleId: rule.id,
+            ruleName: rule.name,
+            matchedBy: matched.matchedBy,
+            token: matched.token,
+            targetProfile: rule.targetProfile,
+            promptPreview: preview(prompt),
+            message: reused
+                ? '手动路由生图：复用已改写提示词（未调用 LLM），已交给目标档案'
+                : '手动路由生图：已重新调用 LLM 改写，已交给目标档案',
+        });
+        toast('success', reused
+            ? `已复用现有提示词，按规则路由到「${rule.targetProfile}」`
+            : `已重新改写提示词，按规则路由到「${rule.targetProfile}」`);
+    } catch (error) {
+        const messageText = String(error?.message || error);
+        log(ctx, {
+            messageId,
+            blockIndex: block.index,
+            stage: 'manual-route',
+            status: 'error',
+            ruleName: rule.name,
+            targetProfile: rule.targetProfile,
+            message: `手动路由失败：${messageText}`,
+        });
+        toast('error', `路由生图失败：${messageText}`);
+    } finally {
+        routeRegenBusy.delete(busyKey);
+        ownBtn.disabled = false;
+        ownBtn.textContent = originalLabel;
     }
 }
 
@@ -681,7 +941,7 @@ function scheduleMessage(messageId, delay = 120) {
     if (scheduledTimers.has(id)) clearTimeout(scheduledTimers.get(id));
     scheduledTimers.set(id, setTimeout(() => {
         scheduledTimers.delete(id);
-        processMessage(id).catch((error) => console.warn('[st-image-router] 自动处理异常：', error));
+        processMessage(id).catch((error) => console.warn('[st-image-router] 自动处理异常：', error)).finally(() => scheduleRouteRegenSync(220));
     }, delay));
 }
 
@@ -719,6 +979,7 @@ export function installPromptAdapterEngine(win = globalThis) {
         const onMessage = (id) => {
             preparePendingPlaceholderTokens(ctx, id);
             scheduleMessage(id, 160);
+            scheduleRouteRegenSync(260);
         };
         es.on(et.MESSAGE_RECEIVED || 'message_received', onMessage);
         es.on(et.CHARACTER_MESSAGE_RENDERED || 'character_message_rendered', onMessage);
@@ -726,10 +987,12 @@ export function installPromptAdapterEngine(win = globalThis) {
             const targetId = id ?? findLatestAssistantMessageId(ctx);
             preparePendingPlaceholderTokens(ctx, targetId);
             scheduleMessage(targetId, 250);
+            scheduleRouteRegenSync(320);
         });
         es.on(et.MESSAGE_EDITED || 'message_edited', (id) => {
             preparePendingPlaceholderTokens(ctx, id);
             scheduleMessage(id, 250);
+            scheduleRouteRegenSync(320);
         });
         es.on(et.GENERATION_ENDED || 'generation_ended', () => {
             // In streaming mode SillyTavern emits GENERATION_ENDED right
@@ -739,8 +1002,12 @@ export function installPromptAdapterEngine(win = globalThis) {
             const latestId = findLatestAssistantMessageId(ctx);
             if (latestId >= 0) preparePendingPlaceholderTokens(ctx, latestId);
             scheduleLatestAssistant(450);
+            scheduleRouteRegenSync(600);
         });
-        es.on(et.CHAT_CHANGED || 'chat_changed', () => setTimeout(scanRecentMessages, 900));
+        es.on(et.CHAT_CHANGED || 'chat_changed', () => setTimeout(() => {
+            scanRecentMessages();
+            scheduleRouteRegenSync(250);
+        }, 900));
 
         if (!clickGuardBound && typeof document !== 'undefined') {
             clickGuardBound = true;
@@ -758,7 +1025,17 @@ export function installPromptAdapterEngine(win = globalThis) {
                 }
             }, true);
         }
-        setTimeout(scanRecentMessages, 1300);
+        if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && !routeRegenObserver) {
+            const observeRoot = document.getElementById('chat') || document.body;
+            if (observeRoot) {
+                routeRegenObserver = new MutationObserver(() => scheduleRouteRegenSync(180));
+                routeRegenObserver.observe(observeRoot, { childList: true, subtree: true });
+            }
+        }
+        setTimeout(() => {
+            scanRecentMessages();
+            scheduleRouteRegenSync(80);
+        }, 1300);
         console.info('[st-image-router] imgthink 适配器引擎已启动');
         return true;
     };
