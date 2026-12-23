@@ -212,11 +212,17 @@ test('normalizeRule preserves legacy keywords/regex as a structured match and su
 
     const structured = normalizeRule({
         id: 's', name: 'S', capabilityCard: ' card ', targetProfile: 'qwen', promptRule: 'p',
+        fixedPositive: ' masterpiece, best quality ', fixedPositiveEnd: ' sharp focus ',
+        fixedNegative: ' lowres, bad anatomy ', useHostNegative: 'true',
         match: { fields: ['画面文字'], fieldsNonEmpty: ['画面文字'] },
         override: { when: { fieldsNonEmpty: ['画面文字'] }, reason: 'text' },
         baseReject: { reason: 'no condition' },
     });
     assert.equal(structured.capabilityCard, 'card');
+    assert.equal(structured.fixedPositive, 'masterpiece, best quality');
+    assert.equal(structured.fixedPositiveEnd, 'sharp focus');
+    assert.equal(structured.fixedNegative, 'lowres, bad anatomy');
+    assert.equal(structured.useHostNegative, true);
     assert.equal(structured.match.fieldsNonEmpty[0], '画面文字');
     assert.equal(structured.override.reason, 'text');
     assert.equal(structured.baseReject, null, 'empty guard conditions normalize to null');
@@ -248,6 +254,10 @@ test('v3 rule-set export/import round-trips structured fields and keeps temporar
             },
             override: { when: { fieldsNonEmpty: ['画面文字'] }, reason: '文字排版' },
             baseReject: { when: { fields: ['服装'], anyOf: ['R18'] }, reason: '基底短板' },
+            fixedPositive: 'masterpiece, best quality, score_7, safe',
+            fixedPositiveEnd: 'best quality, amazing quality, very aesthetic, absurdres',
+            fixedNegative: 'worst quality, low quality, score_1, score_2, score_3, artist name',
+            useHostNegative: true,
             targetProfile: 'krea2', promptRule: 'p',
         }],
     });
@@ -257,6 +267,10 @@ test('v3 rule-set export/import round-trips structured fields and keeps temporar
     assert.deepEqual(exported.rules[0].match.allOf, [['写实', '摄影'], ['硬核']]);
     assert.deepEqual(exported.rules[0].override, { when: { fields: [], allOf: [], anyOf: [], exclude: [], fieldsNonEmpty: ['画面文字'] }, reason: '文字排版' });
     assert.equal(exported.rules[0].baseReject.reason, '基底短板');
+    assert.equal(exported.rules[0].fixedPositive, 'masterpiece, best quality, score_7, safe');
+    assert.equal(exported.rules[0].fixedPositiveEnd, 'best quality, amazing quality, very aesthetic, absurdres');
+    assert.equal(exported.rules[0].fixedNegative, 'worst quality, low quality, score_1, score_2, score_3, artist name');
+    assert.equal(exported.rules[0].useHostNegative, true);
     const imported = parseImportedRuleSet(exported);
     assert.equal(imported.ok, true);
     assert.notEqual(imported.ruleSet.rules[0].id, 'r1');
@@ -270,6 +284,10 @@ test('v3 rule-set export/import round-trips structured fields and keeps temporar
     assert.deepEqual(rule.match.fieldsNonEmpty, ['画面文字']);
     assert.equal(rule.override.reason, '文字排版');
     assert.deepEqual(rule.baseReject.when.anyOf, ['R18']);
+    assert.equal(rule.fixedPositive, 'masterpiece, best quality, score_7, safe');
+    assert.equal(rule.fixedPositiveEnd, 'best quality, amazing quality, very aesthetic, absurdres');
+    assert.equal(rule.fixedNegative, 'worst quality, low quality, score_1, score_2, score_3, artist name');
+    assert.equal(rule.useHostNegative, true);
 
     // Clearing a guard condition during UI editing must not wipe its reason.
     const editing = normalizeRule({
@@ -666,4 +684,51 @@ test('character/chat binding storage and effective precedence are deterministic'
         'group chats do not inherit one group member character card binding',
     );
     assert.equal(describeDecision(planRoute({ imgthink: '画风判断: 写实', cfg: makeCfg({ routingMode: 'rule' }) })).includes('规则'), true);
+});
+
+test('default rule fixed prompts migrate once, survive old empty fields, and stay cleared after marker persists', () => {
+    const rawRules = [
+        { id: 'sir-rule-qwen-nl', targetProfile: 'qwen', promptRule: 'p' },
+        { id: 'sir-rule-realistic-krea2', targetProfile: 'krea2', promptRule: 'p' },
+        {
+            id: 'sir-rule-anime-anima', targetProfile: '20_Anima_基础_turbo8步', promptRule: 'p',
+            fixedPositive: '', fixedPositiveEnd: '', fixedNegative: '', useHostNegative: false,
+        },
+    ];
+    const raw = {
+        version: 3, routingMode: 'hybrid',
+        ruleSets: [{ id: 'set-default', name: '默认规则集', rules: rawRules }],
+    };
+    const migrated = normalizeAdapterSettings(raw);
+    assert.equal(migrated.fixedPromptDefaultsVersion, 1);
+    const anima = migrated.rules.find((rule) => rule.id === 'sir-rule-anime-anima');
+    assert.equal(anima.fixedPositive, 'masterpiece, best quality, score_7, safe');
+    assert.equal(anima.fixedPositiveEnd, 'best quality, amazing quality, very aesthetic, absurdres');
+    assert.equal(anima.fixedNegative, 'worst quality, low quality, score_1, score_2, score_3, artist name');
+    assert.equal(anima.useHostNegative, true);
+    const qwen = migrated.rules.find((rule) => rule.id === 'sir-rule-qwen-nl');
+    assert.equal(qwen.fixedPositive, '');
+    assert.equal(qwen.useHostNegative, false);
+
+    // Existing custom fixed fields are never overwritten by the migration.
+    const customRaw = JSON.parse(JSON.stringify(raw));
+    customRaw.ruleSets[0].rules[2].fixedPositive = 'my custom fixed prefix';
+    const custom = normalizeAdapterSettings(customRaw);
+    const customAnima = custom.rules.find((rule) => rule.id === 'sir-rule-anime-anima');
+    assert.equal(customAnima.fixedPositive, 'my custom fixed prefix');
+    assert.equal(customAnima.fixedPositiveEnd, '');
+    assert.equal(customAnima.fixedNegative, '');
+
+    // Once the marker is persisted, intentionally cleared fields stay cleared.
+    const clearedInput = JSON.parse(JSON.stringify(migrated));
+    Object.assign(clearedInput.ruleSets[0].rules.find((rule) => rule.id === 'sir-rule-anime-anima'), {
+        fixedPositive: '', fixedPositiveEnd: '', fixedNegative: '', useHostNegative: false,
+    });
+    const cleared = normalizeAdapterSettings(clearedInput);
+    const clearedAnima = cleared.rules.find((rule) => rule.id === 'sir-rule-anime-anima');
+    assert.equal(cleared.fixedPromptDefaultsVersion, 1);
+    assert.equal(clearedAnima.fixedPositive, '');
+    assert.equal(clearedAnima.fixedPositiveEnd, '');
+    assert.equal(clearedAnima.fixedNegative, '');
+    assert.equal(clearedAnima.useHostNegative, false);
 });

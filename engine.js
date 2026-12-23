@@ -694,6 +694,55 @@ function explainRouterFailure(decision) {
     return `（智能选择失败：${decision.router.errorCode || 'unknown'}）`;
 }
 
+/**
+ * Prepare an existing st-chatu8 image button for a reroute / rewrite.
+ * The host sends `dataset.change || dataset.link` as the actual prompt, and
+ * restores `video`/`activeMode` after prior generations. Replacing only
+ * dataset.link leaves the old prompt in dataset.change, so the host would send
+ * the stale prompt and the pending target route would not match. Keep
+ * dataset.requestId so the existing span with the same id receives the new image.
+ */
+function prepareNativeButtonForReroute(button, { prompt, ruleId }) {
+    if (!button?.dataset) return;
+    button.disabled = false;
+    button.dataset.link = prompt;
+    button.dataset.imageTag = prompt;
+    button.dataset.sirRule = ruleId;
+    delete button.dataset.change;
+    delete button.dataset.video;
+    delete button.dataset.activeMode;
+    delete button.dataset.videoPrompt;
+    delete button.dataset.videoImage;
+    delete button.dataset.retouchPrompt;
+    delete button.dataset.retouchImage;
+    delete button.dataset.sirRewriting;
+    button.textContent = '生成图片';
+}
+
+/**
+ * Click the native st-chatu8 button programmatically while marking the click
+ * as internal so the capture-phase native-click interceptor lets it through to
+ * st-chatu8's own handler (which fetches our already-registered target route).
+ */
+function clickNativeButtonForReroute(button) {
+    if (!button || typeof button.click !== 'function') return;
+    if (button.dataset) button.dataset.sirInternalClick = '1';
+    try {
+        button.click();
+    } finally {
+        if (button.dataset) delete button.dataset.sirInternalClick;
+    }
+}
+
+function fixedPromptRouteFields(rule) {
+    return {
+        fixedPositive: rule?.fixedPositive || '',
+        fixedPositiveEnd: rule?.fixedPositiveEnd || '',
+        fixedNegative: rule?.fixedNegative || '',
+        useHostNegative: Boolean(rule?.useHostNegative),
+    };
+}
+
 function abortAutoProcessesForMessage(messageId) {
     const target = Number(messageId);
     if (!Number.isFinite(target)) return;
@@ -1033,14 +1082,10 @@ export async function processMessage(messageId, options = {}) {
                 });
                 continue;
             }
-            button.disabled = false;
-            button.dataset.link = result.prompt;
-            button.dataset.imageTag = result.prompt;
             button.dataset.sirManaged = '1';
-            button.dataset.sirRule = result.rule.id;
-            delete button.dataset.sirRewriting;
-            button.textContent = '生成图片';
+            prepareNativeButtonForReroute(button, { prompt: result.prompt, ruleId: result.rule.id });
             registerPendingRoute({
+                ...fixedPromptRouteFields(result.rule),
                 prompt: result.prompt,
                 targetProfile: result.rule.targetProfile,
                 model: resolveTargetModel(ctx?.extensionSettings?.['st-chatu8'], result.rule.targetProfile),
@@ -1055,7 +1100,7 @@ export async function processMessage(messageId, options = {}) {
                 chatId,
             });
             try {
-                button.click();
+                clickNativeButtonForReroute(button);
             } catch (error) {
                 summary.failed += 1;
                 log(ctx, {
@@ -1789,6 +1834,7 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
             console.warn('[st-image-router] 手动路由改写后保存聊天失败：', error);
         }
         registerPendingRoute({
+            ...fixedPromptRouteFields(rule),
             prompt,
             targetProfile: rule.targetProfile,
             model,
@@ -1802,12 +1848,8 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
             blockIndex: block.index,
             chatId: String(ctx.chatId || ''),
         });
-        nativeBtn.dataset.link = prompt;
-        nativeBtn.dataset.imageTag = prompt;
-        nativeBtn.dataset.sirRule = rule.id;
-        nativeBtn.disabled = false;
-        delete nativeBtn.dataset.sirRewriting;
-        nativeBtn.click();
+        prepareNativeButtonForReroute(nativeBtn, { prompt, ruleId: rule.id });
+        clickNativeButtonForReroute(nativeBtn);
         const modePrefix = targetRuleId
             ? `改用规则「${rule.name || rule.id}」重画`
             : (forceLlm ? '重新改写并路由' : '手动路由生图');
@@ -1951,7 +1993,40 @@ export function installPromptAdapterEngine(win = globalThis) {
                     event.stopImmediatePropagation();
                     event.stopPropagation();
                     toast('info', 'imgthink 适配器正在改写提示词，请稍候…');
+                    return;
                 }
+                // Programmatic clicks from the adapter itself must reach st-chatu8
+                // with the pending route already registered.
+                if (button.dataset?.sirInternalClick === '1') return;
+                // Direct clicks on the native st-chatu8 button previously bypassed
+                // all routing: the host used its active profile + global anima
+                // prompt preset (e.g. Qwen model with "masterpiece, best quality,
+                // score_7, safe" prefix). Route them through the adapter instead.
+                const ctx = getCtx();
+                if (!ctx) return;
+                const cfg = normalizeAdapterSettings(ctx.extensionSettings?.[SETTINGS_KEY] || {});
+                if (!cfg.enabled) return;
+                const messageId = getMesIdFromElement(button);
+                if (messageId < 0) return;
+                const message = ctx.chat?.[messageId];
+                if (!message || typeof message.mes !== 'string') return;
+                const blocks = parseImageBlocks(message.mes);
+                if (!blocks.length) return;
+                const mesEl = button.closest?.('.mes');
+                const textEl = mesEl?.querySelector?.('.mes_text') || mesEl;
+                let position = -1;
+                try {
+                    const allButtons = textEl?.querySelectorAll ? Array.from(textEl.querySelectorAll('button.image-tag-button')) : [];
+                    position = allButtons.indexOf(button);
+                } catch { /* ignore */ }
+                const block = findBlockForNativeButton(blocks, button, position);
+                if (!block) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                event.stopPropagation();
+                handleRouteRegenClick(messageId, block.index, button, null, {}).catch((error) => {
+                    console.warn('[st-image-router] 原生按钮路由拦截异常：', error);
+                });
             }, true);
         }
         if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && !routeRegenObserver) {

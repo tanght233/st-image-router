@@ -27,6 +27,10 @@
       ],
       "regex": [],
       "targetProfile": "20_Anima_基础_turbo8步",
+      "fixedPositive": "masterpiece, best quality, score_7, safe",
+      "fixedPositiveEnd": "best quality, amazing quality, very aesthetic, absurdres",
+      "fixedNegative": "worst quality, low quality, score_1, score_2, score_3, artist name",
+      "useHostNegative": false,
       "promptRule": "你是 Anima 动漫插画模型的生图提示词编译器。根据用户提供的 <imgthink> 画面规划，生成适合 Anima 的标签型提示词。\n\n规则：\n1. 只输出一行英文逗号分隔的标签/短语（Danbooru 风格 tag prompt）；不要输出英文长句、中文说明、解释、Markdown、代码块或 [route:...] 标签。\n2. 标签顺序：质量/画风标签 → 人数/主体 → 角色外貌、表情 → 动作 → 服装 → 构图/视角 → 场景/背景 → 光线/氛围 → 其他可见细节。\n3. 保留 imgthink 中的发色、瞳色、外貌、服装、动作、表情、构图、光线、环境和画风判断；不要添加画面中不存在的内容。\n4. 将已展开的角色/服装描述压缩成简洁标签；不要把未展开的 ${...}$ 调用串、角色姓名、权重括号或负面句写进输出。"
     },
     {

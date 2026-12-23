@@ -156,12 +156,65 @@ test('rewrites jiuguan body to target profile using pending prompt and logs succ
     const inner = JSON.parse(outer.prompt);
     const outGraph = inner.prompt;
     const positive = Object.values(outGraph).map((n) => n?.inputs?.text).find((t) => typeof t === 'string' && t.includes('rainy window'));
-    assert.ok(positive.includes(rewrittenPrompt));
-    assert.equal(positive.includes('best quality'), false, 'uses rewritten prompt, not host-appended suffix');
+    assert.equal(positive, rewrittenPrompt, 'no per-rule fixed parts: positive is the raw Rewriter prompt, not the host-composed graph prompt');
+    assert.equal(positive.includes('best quality'), false);
     const model = Object.values(outGraph).find((n) => n?.inputs?.unet_name)?.inputs?.unet_name;
     assert.equal(model, 'krea2_turbo.safetensors');
-    const negative = Object.values(outGraph).map((n) => n?.inputs?.text).find((t) => typeof t === 'string' && t.includes('bad, lowres'));
-    assert.equal(negative, 'bad, lowres', 'fallback negative prompt injected');
+    assert.equal(outGraph['6'].inputs.text, '', 'host global negative is not inherited unless the rule opts in');
+});
+
+test('per-rule fixed positive/negative prompts are composed; host negative is only prepended when opted in', () => {
+    clearPendingRoutes();
+    const st = makeStSettings();
+    const main = 'anime main, 1girl, solo, best quality';
+    const graph = makeGraph(st.worker, `${main}, host suffix, best quality, amazing quality`);
+    registerPendingRoute({
+        prompt: main,
+        targetProfile: 'anima',
+        ruleId: 'r-anima',
+        ruleName: '动漫→Anima',
+        fixedPositive: 'masterpiece, best quality, score_7, safe',
+        fixedPositiveEnd: 'best quality, amazing quality, very aesthetic, absurdres',
+        fixedNegative: 'worst quality, low quality, score_1, score_2, score_3, artist name',
+        useHostNegative: true,
+    });
+    const base = {
+        urlStr: 'http://127.0.0.1:8000/api/sd/comfy/generate',
+        method: 'POST',
+        bodyText: jiuguanBody(graph),
+        stack: 'Error\n at generateComfyUIImage\n at startGenerationProcess',
+        originStack: 'startGenerationProcess',
+        stSettings: st,
+        adapterSettings: enabled,
+    };
+    let plan = planAdapterRequest(base);
+    assert.equal(plan.action, 'rewrite');
+    let outer = JSON.parse(plan.bodyText);
+    let outGraph = JSON.parse(outer.prompt).prompt;
+    assert.equal(outGraph['5'].inputs.text, 'masterpiece, best quality, score_7, safe, anime main, 1girl, solo, amazing quality, very aesthetic, absurdres');
+    assert.equal(outGraph['6'].inputs.text, 'bad, lowres, worst quality, low quality, score_1, score_2, score_3, artist name');
+    assert.match(plan.record.promptPreview, /^masterpiece, best quality/);
+
+    clearPendingRoutes();
+    const kreaMain = 'A realistic rain-soaked street at night, cinematic light.';
+    const kreaGraph = makeGraph(st.worker, `${kreaMain}, host suffix`);
+    registerPendingRoute({
+        prompt: kreaMain,
+        targetProfile: 'krea2',
+        ruleId: 'r-krea',
+        ruleName: '写实→Krea2',
+        fixedPositive: 'cinematic',
+        fixedPositiveEnd: 'film grain',
+        fixedNegative: 'deformed, lowres',
+        useHostNegative: false,
+    });
+    plan = planAdapterRequest({ ...base, bodyText: jiuguanBody(kreaGraph) });
+    assert.equal(plan.action, 'rewrite');
+    outer = JSON.parse(plan.bodyText);
+    outGraph = JSON.parse(outer.prompt).prompt;
+    assert.equal(outGraph['4'].inputs.text, 'cinematic, A realistic rain-soaked street at night, cinematic light., film grain');
+    assert.equal(outGraph['6'].inputs.text, 'deformed, lowres');
+    assert.equal(outGraph['6'].inputs.text.includes('bad, lowres'), false, 'Qwen/Krea fixed negative does not inherit anime UCP');
 });
 
 test('blocks a request still carrying the pending imgthink placeholder', () => {

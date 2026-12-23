@@ -20,6 +20,7 @@ function makeCtx() {
         rules: [
             {
                 id: 'qwen', name: 'Qwen 主规则', enabled: true, priority: 100, targetProfile: 'qwen', promptRule: 'qwen rewrite rule', capabilityCard: '中文海报排版；不擅长硬核 R18',
+                fixedPositive: 'cinematic, masterpiece', fixedPositiveEnd: 'sharp focus', fixedNegative: 'lowres, bad anatomy', useHostNegative: false,
                 match: { fields: ['画风判断'], anyOf: ['写实', '海报'] },
                 override: { when: { fieldsNonEmpty: ['画面文字'] }, reason: '画面含文字排版' },
                 baseReject: { when: { fields: ['服装', '动作'], anyOf: ['硬核', 'R18'] }, reason: '基底不适合硬核 R18' },
@@ -99,6 +100,14 @@ test('buildPaneHtml renders v3 global routing settings, base binding and expande
         assert.match(html, /data-rule-field="override\.reason"/);
         assert.match(html, /data-rule-field="baseReject\.when\.fields"/);
         assert.match(html, /data-rule-field="baseReject\.reason"/);
+        assert.match(html, /data-rule-field="fixedPositive"[^>]*>cinematic, masterpiece<\/textarea>/);
+        assert.match(html, /data-rule-field="fixedPositiveEnd"[^>]*>sharp focus<\/textarea>/);
+        assert.match(html, /data-rule-field="fixedNegative"[^>]*>lowres, bad anatomy<\/textarea>/);
+        assert.match(html, /data-rule-field="useHostNegative"/);
+        assert.match(html, /固定提示词（本规则专属）/);
+        assert.match(html, /固定正面（前置）/);
+        assert.match(html, /固定正面（后置）/);
+        assert.match(html, /叠加宿主全局负面/);
         assert.match(html, /画面含文字排版/);
         assert.match(html, /基底不适合硬核 R18/);
         assert.match(html, /硬核 R18/);
@@ -188,6 +197,15 @@ test('UI field handlers persist structured match/guards, router settings and bin
 
         __test__.setRuleField(ruleTarget('qwen', 'capabilityCard', '新能力卡片'));
         assert.equal(getRule('qwen').capabilityCard, '新能力卡片');
+        __test__.setRuleField(ruleTarget('qwen', 'fixedPositive', 'masterpiece, best quality'));
+        __test__.setRuleField(ruleTarget('qwen', 'fixedPositiveEnd', 'amazing quality'));
+        __test__.setRuleField(ruleTarget('qwen', 'fixedNegative', 'worst quality, lowres'));
+        __test__.setRuleField({ ...ruleTarget('qwen', 'useHostNegative', '', 'checkbox'), checked: true });
+        qwen = getRule('qwen');
+        assert.equal(qwen.fixedPositive, 'masterpiece, best quality');
+        assert.equal(qwen.fixedPositiveEnd, 'amazing quality');
+        assert.equal(qwen.fixedNegative, 'worst quality, lowres');
+        assert.equal(qwen.useHostNegative, true);
         // Reason-first editing on a rule without a guard must not silently drop it.
         __test__.setRuleField(ruleTarget('anima', 'override.reason', '先填原因'));
         assert.equal(getRule('anima').override.reason, '先填原因');

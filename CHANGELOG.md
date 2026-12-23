@@ -4,13 +4,17 @@
 
 - 新增纯逻辑 `router.js` 与三阶段路由：阶段 1 硬覆盖 `override` / 基底短板 `baseReject`；阶段 2 `hybrid` 角色卡/会话基底直通；阶段 3 独立快速 Router LLM 读能力卡做白名单 JSON 选模，失败自动降级增强规则引擎与最终兜底。
 - `<imgthink>` 全字段解析；结构化条件支持 `fields / allOf / anyOf / exclude / fieldsNonEmpty`；旧关键词/正则规则加载时等价翻译。
-- 配置结构升到 v3：`routingMode / fallbackRuleId / routerLlm / capabilityCard / match / override / baseReject`；v2 的 `unmatched`/`defaultRuleId` 保留为兼容别名。`npm test` 从 51 项增至 93 项。
+- 配置结构升到 v3：`routingMode / fallbackRuleId / routerLlm / capabilityCard / match / override / baseReject`；v2 的 `unmatched`/`defaultRuleId` 保留为兼容别名。`npm test` 从 51 项增至 96 项。
 - 决策持久化：每图记录 `stage / ruleId / matchedBy / reason / evidence / router / 内容哈希 / model` 到 `message.extra.stImageRouter`，按 swipe:block 隔离并在内容改动后标记过期。
 - 聊天图片决策面板（位于 `.mes_text` 之外，不污染宿主逻辑文本）：显示规则、阶段、原因与过期状态；支持“改用其他规则重画”（只重写该块、强制 Rewriter、不调用 Router）与“设为角色基底”；抽象重写带 swipe/内容哈希竞态取消。
 - 设置页可读性重排：路由模式由长下拉框改为可点选的中文说明卡（「只按规则选模型」/「基底优先，异常再智能选」/「每张图都让 AI 选模型」/「全流程 LLM」），Router 与 Rewriter 拆成两张独立子卡，旧规则默认字段收进「高级」折叠区，并补充基底作用与结果文案。
 - 新增第四种模式 `llm_full`「全流程 LLM：一步选模 + 写词」：由 Rewriter 模型一次读取完整画面、能力卡与各候选 `promptRule`，返回 `{ruleId, reason, prompt}`；校验失败/非法输出自动降级规则引擎 + 普通 Rewriter，复用独立结果缓存。四种模式卡片调整为 2×2；`rule`/`llm_full` 下 Router 卡片置灰说明；设置网格标签统一“标题在上、说明在下”并按行高撑满，任意说明换行时输入框仍底部对齐。
 - 宿主状态按钮改为可反复切换：宿主自动 LLM 生图 / 自动点击任一开启则点击全部关闭，全部关闭时再点全部开启，按钮文字随状态更新。
 - 首次为默认规则集补齐能力卡与保护条件（不改 `promptRule`、正则、启停状态与全局配置）：Qwen 负责文字 override 与硬核 R18 基底短板；Krea2 提升 priority 到 120 并增加硬核写实 override，避免被排在前面的 Qwen 宽正则抢先；Anima 仍停用，仅填能力卡与可在启用后生效的 baseReject。备份见 `backups/st-image-router-tests/rule-defaults-20261223-230035/settings.json`。
+- 修复手动/自动重画复用已有图片按钮时，st-chatu8 原生按钮上残留的 `dataset.change`（旧提示词）、`dataset.video`、`dataset.activeMode` 等状态没有清理的问题：宿主优先发送 `change || link`，之前只替换 `dataset.link` 会让实际请求仍带旧提示词，拦截器匹配不到新 pending 路由；表现为选择了 Anima 且模型档案已是 Anima，但实际提示词仍是上一轮 Qwen 的英文长句，日志也缺少 `stage=route ... 已发送至 ComfyUI`。现在点击前统一清空 `change/video/activeMode/videoPrompt*/retouch*`，保留 `dataset.requestId` 以便已有 span 接住新图，并补充手动/自动流程回归断言。
+- 每条规则新增固定正负面提示词：`fixedPositive`（正面前置）、`fixedPositiveEnd`（正面后置）、`fixedNegative`（固定负面）与 `useHostNegative`（是否叠加宿主当前负面/UCP）。拦截器按“前置固定 + Rewriter 主提示词 + 后置固定”拼正面，固定负面按本规则渲染；逗号标签大小写不敏感去重；不再默认把宿主全局负面或别的模型固定词套给目标模型。UI / 规则导入导出 / 内置规则及示例均已更新；Anima 规则默认把 `masterpiece, best quality, score_7, safe`、AQT 后置与 `worst quality, … artist name` 负面拆到正确槽位，Qwen/Krea 留空且不继承 Anima 的 UCP。备份见 `backups/st-image-router-tests/rule-fixed-prompts-20261224-004319/settings.json`。
+- 增加一次性默认规则迁移（`fixedPromptDefaultsVersion: 1`）：旧配置或旧标签页把三条默认规则的固定字段保存为空/缺失时，新版加载仍会自动补齐 Anima 的固定正负面，并在界面初始化时保存；用户之后主动清空不会被反复回填。
+- 修复直接点击原生 st-chatu8 “生成图片”按钮绕过适配器的问题：已处理消息里的原生按钮点击现在被 capture 拦截并调用 `handleRouteRegenClick` 按当前规则重新路由/改写（`llm_full` 会重新一步选模+写词）；适配器自动/手动内部点击通过 `sirInternalClick` 标记放行。之前原生直点没有 pending 路由，宿主会用当前默认档案 + 全局 `yushe.anima` 拼提示词，导致出现“Qwen 模型 + Anima 前缀/标签格式”的错误请求；日志里也没有 `stage=route` 记录。
 - 规则测试器展示解析后的全字段、阶段、证据、Router 耗时/失败码与降级结果；全局设置新增路由模式、最终兜底、Router LLM 独立配置及角色/会话基底选择。
 - 文档：新增 `docs/routing-pipeline-v3-plan.md`（方案、任务、验收与实施结果）；更新 README 配置说明与默认值。
 - 审查补强：自动流程的 swipe/编辑取消与 `swipes[swipe_id]` 同步、决策延后写入；角色基底改用 `ctx.writeExtensionField()` 真持久化；新旧规则字段归并规则、任意字段名解析兼容、无效正则诊断与导入拒绝、Router 去 `reasoning_effort`、缓存键补全。

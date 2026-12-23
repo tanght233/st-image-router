@@ -302,6 +302,53 @@ export function getFallbackNegativePrompt(stSettings) {
     return `${ucp}, ${presetNegative}`;
 }
 
+function normalizePromptPiece(value) {
+    return String(value ?? '').replace(/\r\n?/g, '\n').trim();
+}
+
+function joinPromptItems(parts) {
+    const cleaned = parts.map(normalizePromptPiece).filter(Boolean);
+    if (cleaned.length === 0) return '';
+    const seen = new Set();
+    const items = [];
+    for (const part of cleaned) {
+        for (const raw of part.split(',')) {
+            const item = raw.trim();
+            if (!item) continue;
+            const key = item.replace(/\s+/g, ' ').toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push(item);
+        }
+    }
+    return items.join(', ');
+}
+
+/**
+ * Compose the final positive/negative prompt for one routing rule, mirroring
+ * st-chatu8's zhengmian/fumian order but scoped to the rule:
+ *   positive = fixedPositive + main LLM prompt + fixedPositiveEnd
+ *   negative = [host global negative when opted in] + fixedNegative
+ * Exact duplicate comma-separated tags are removed (case-insensitive) so a
+ * fixed quality tag is not repeated when the Rewriter already emitted it.
+ * When no fixed positive parts are configured the main prompt is returned
+ * untouched. Empty fixed fields add nothing (no implicit cross-model presets).
+ */
+export function composeRulePrompts({
+    prompt,
+    fixedPositive = '',
+    fixedPositiveEnd = '',
+    fixedNegative = '',
+    hostNegative = '',
+}) {
+    const main = normalizePromptPiece(prompt);
+    const prefix = normalizePromptPiece(fixedPositive);
+    const suffix = normalizePromptPiece(fixedPositiveEnd);
+    const positive = prefix || suffix ? joinPromptItems([prefix, main, suffix]) : main;
+    const negative = joinPromptItems([hostNegative, fixedNegative]);
+    return { positive, negative };
+}
+
 /**
  * Resolve the model name that renderTargetWorkflow() would actually bake into
  * the outgoing graph for a target profile (mirrors its effectiveModel logic).

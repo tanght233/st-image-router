@@ -440,7 +440,7 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
         id: 'set-src',
         name: '我的规则集',
         rules: [
-            { id: 'rule-a', name: '写实', enabled: true, priority: 120, keywords: ['写实', '真实'], regex: ['/photoreal/i'], targetProfile: 'krea2', promptRule: 'prompt A' },
+            { id: 'rule-a', name: '写实', enabled: true, priority: 120, keywords: ['写实', '真实'], regex: ['/photoreal/i'], targetProfile: 'krea2', fixedPositive: 'cinematic', fixedPositiveEnd: 'film grain', fixedNegative: 'deformed', useHostNegative: true, promptRule: 'prompt A' },
             { id: 'rule-b', name: '停用规则', enabled: false, priority: 50, keywords: ['停用'], targetProfile: 'anima', promptRule: 'prompt B' },
         ],
     });
@@ -451,6 +451,10 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
     assert.equal(exported.rules.length, 2);
     assert.equal(exported.rules[0].id, undefined, 'ids are not exported');
     assert.deepEqual(exported.rules[0].keywords, ['写实', '真实']);
+    assert.equal(exported.rules[0].fixedPositive, 'cinematic');
+    assert.equal(exported.rules[0].fixedPositiveEnd, 'film grain');
+    assert.equal(exported.rules[0].fixedNegative, 'deformed');
+    assert.equal(exported.rules[0].useHostNegative, true);
 
     const parsed = parseImportedRuleSet(JSON.stringify(exported));
     assert.equal(parsed.ok, true);
@@ -463,6 +467,12 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
     assert.equal(parsed.ruleSet.rules[0].enabled, true);
     assert.equal(parsed.ruleSet.rules[1].enabled, false);
     assert.deepEqual(parsed.ruleSet.rules[0].regex, ['/photoreal/i']);
+    assert.equal(parsed.ruleSet.rules[0].fixedPositive, 'cinematic');
+    assert.equal(parsed.ruleSet.rules[0].fixedPositiveEnd, 'film grain');
+    assert.equal(parsed.ruleSet.rules[0].fixedNegative, 'deformed');
+    assert.equal(parsed.ruleSet.rules[0].useHostNegative, true);
+    assert.equal(parsed.ruleSet.rules[1].fixedPositive, '');
+    assert.equal(parsed.ruleSet.rules[1].useHostNegative, false);
     assert.notEqual(parsed.ruleSet.rules[0].id, parsed.ruleSet.rules[1].id);
 
     // Bare rules array and wrapped { rules } are also accepted.

@@ -21,6 +21,7 @@ import {
     graphSignature,
     renderTargetWorkflow,
     toTrimmedString,
+    composeRulePrompts,
 } from './workflow.js';
 
 export const ROUTER_INSTALL_FLAG = '__stImageRouterFetchInstalled';
@@ -51,6 +52,10 @@ export function registerPendingRoute(entry) {
         token: String(entry.token ?? ''),
         routeStage: String(entry.routeStage ?? ''),
         reasonCode: String(entry.reasonCode ?? ''),
+        fixedPositive: String(entry.fixedPositive ?? '').trim(),
+        fixedPositiveEnd: String(entry.fixedPositiveEnd ?? '').trim(),
+        fixedNegative: String(entry.fixedNegative ?? '').trim(),
+        useHostNegative: entry.useHostNegative === true || entry.useHostNegative === 'true',
         messageId: entry.messageId,
         blockIndex: entry.blockIndex,
         chatId: String(entry.chatId ?? ''),
@@ -248,7 +253,14 @@ export function planAdapterRequest({
     const pending = takePendingRouteForPrompt(rawPositive);
     if (!pending) return { action: 'passthrough', reason: 'no-pending-target' };
 
-    const negativePrompt = getFallbackNegativePrompt(stSettings);
+    const hostNegative = pending.useHostNegative ? getFallbackNegativePrompt(stSettings) : '';
+    const composed = composeRulePrompts({
+        prompt: pending.prompt,
+        fixedPositive: pending.fixedPositive,
+        fixedPositiveEnd: pending.fixedPositiveEnd,
+        fixedNegative: pending.fixedNegative,
+        hostNegative,
+    });
     const rendered = renderTargetWorkflow({
         stSettings,
         target: {
@@ -256,8 +268,8 @@ export function planAdapterRequest({
             modelOverride: pending.modelOverride || '',
             workerOverrideId: pending.workerOverrideId || '',
         },
-        prompt: pending.prompt,
-        negativePrompt,
+        prompt: composed.positive,
+        negativePrompt: composed.negative,
     });
     if (!rendered || !rendered.ok) {
         return {
@@ -271,7 +283,7 @@ export function planAdapterRequest({
                 matchedBy: pending.matchedBy,
                 token: pending.token,
                 targetProfile: pending.targetProfile,
-                promptPreview: previewText(pending.prompt),
+                promptPreview: previewText(composed.positive),
                 message: `目标工作流渲染失败：${rendered?.error || '未知错误'}（已回退宿主原请求）`,
             },
         };
@@ -298,7 +310,7 @@ export function planAdapterRequest({
         workerId: rendered.workerId,
         workerSource: rendered.workerSource,
         model: rendered.effectiveModel || '',
-        promptPreview: previewText(pending.prompt),
+        promptPreview: previewText(composed.positive),
         message: '已按目标档案渲染并发送至 ComfyUI',
     };
     return { action: 'rewrite', bodyText: rewrittenBody, record };

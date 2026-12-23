@@ -20,6 +20,8 @@ const BASE_RULES = [
         match: { fields: ['画风判断'], anyOf: ['写实', '摄影', '海报'] },
         override: { when: { fieldsNonEmpty: ['画面文字'] }, reason: '画面含文字排版' },
         baseReject: { when: { fields: ['服装', '动作'], anyOf: ['硬核', '露骨', 'R18'] }, reason: '基底不适合硬核 R18' },
+        fixedPositive: 'cinematic, best quality', fixedPositiveEnd: 'sharp focus',
+        fixedNegative: 'deformed, lowres', useHostNegative: false,
         targetProfile: 'qwen', promptRule: 'rewrite qwen',
     },
     {
@@ -30,6 +32,8 @@ const BASE_RULES = [
             when: { fields: ['画风判断', '服装', '动作'], allOf: [['写实', '真人', '摄影'], ['硬核', '露骨', 'R18']], exclude: ['二次元'] },
             reason: '硬核写实 R18',
         },
+        fixedPositive: 'photoreal', fixedPositiveEnd: 'film grain',
+        fixedNegative: 'deformed', useHostNegative: false,
         targetProfile: 'krea2', promptRule: 'rewrite krea',
     },
     {
@@ -282,7 +286,20 @@ test('manual target-rule reroute rewrites only the chosen block, persists decisi
     let saveCount = 0;
     ctx.saveChat = async () => { saveCount += 1; };
     let clicked = 0;
-    const nativeBtn = { isConnected: true, disabled: true, dataset: {}, click: () => { clicked += 1; } };
+    let internalClickFlag = null;
+    const nativeBtn = {
+        isConnected: true,
+        disabled: true,
+        dataset: {
+            change: 'old prompt B',
+            video: 'old video prompt',
+            activeMode: 'video',
+            requestId: 'req-manual-1',
+            videoPrompt: 'old video template',
+            retouchPrompt: 'old retouch template',
+        },
+        click: () => { clicked += 1; internalClickFlag = nativeBtn.dataset.sirInternalClick; },
+    };
     const originalFetch = globalThis.fetch;
     const originalST = globalThis.SillyTavern;
     const fetchImpl = makeFetch(() => 'Krea narrative prompt for the targeted second block.');
@@ -302,7 +319,23 @@ test('manual target-rule reroute rewrites only the chosen block, persists decisi
         assert.equal(message.swipes[0], message.mes);
         assert.equal(saveCount, 1);
         assert.equal(clicked, 1);
+        assert.equal(internalClickFlag, '1', 'programmatic native click is marked internal so the capture interceptor lets it through');
+        assert.equal('sirInternalClick' in nativeBtn.dataset, false, 'internal click marker is cleaned up after click');
         assert.equal(nativeBtn.dataset.sirRule, 'krea');
+        assert.equal(nativeBtn.dataset.link, 'Krea narrative prompt for the targeted second block.');
+        assert.equal(nativeBtn.dataset.imageTag, 'Krea narrative prompt for the targeted second block.');
+        assert.equal('change' in nativeBtn.dataset, false, 'stale host dataset.change must be cleared so the new prompt is sent');
+        assert.equal('video' in nativeBtn.dataset, false);
+        assert.equal('activeMode' in nativeBtn.dataset, false);
+        assert.equal('videoPrompt' in nativeBtn.dataset, false);
+        assert.equal('retouchPrompt' in nativeBtn.dataset, false);
+        assert.equal(nativeBtn.dataset.requestId, 'req-manual-1', 'requestId is kept so the existing span receives the new image');
+        const pendingManual = __engineTest__.getPendingRoutes().at(-1);
+        assert.equal(pendingManual.ruleId, 'krea');
+        assert.equal(pendingManual.fixedPositive, 'photoreal');
+        assert.equal(pendingManual.fixedPositiveEnd, 'film grain');
+        assert.equal(pendingManual.fixedNegative, 'deformed');
+        assert.equal(pendingManual.useHostNegative, false);
         const record = message.extra.stImageRouter.blocks['0:1'];
         assert.equal(record.stage, 'manual');
         assert.equal(record.ruleId, 'krea');
@@ -352,12 +385,22 @@ function installFakeDom(messageId) {
     const previousDocument = globalThis.document;
     const previousCss = globalThis.CSS;
     let clickCount = 0;
+    const clicks = [];
     const button = {
-        dataset: { link: 'image###__SIR_IMGTHINK_PENDING__###' },
+        dataset: {
+            link: 'image###__SIR_IMGTHINK_PENDING__###',
+            change: 'stale host change prompt',
+            video: 'stale video prompt',
+            activeMode: 'video',
+            requestId: 'req-auto-0',
+        },
         disabled: false,
         isConnected: true,
         textContent: '生成图片',
-        click() { clickCount += 1; },
+        click() {
+            clickCount += 1;
+            clicks.push({ ...button.dataset });
+        },
     };
     const messageEl = {
         querySelectorAll(selector) {
@@ -380,7 +423,12 @@ function installFakeDom(messageId) {
         if (previousCss === undefined) delete globalThis.CSS;
         else globalThis.CSS = previousCss;
     };
-    return { button, get clickCount() { return clickCount; }, restore };
+    return {
+        button,
+        get clickCount() { return clickCount; },
+        get lastClick() { return clicks.at(-1) || null; },
+        restore,
+    };
 }
 
 test('processMessage auto flow: active base skips Router, rewrites, stores decision and clicks native button', async () => {
@@ -401,6 +449,15 @@ test('processMessage auto flow: active base skips Router, rewrites, stores decis
         assert.equal(fetchImpl.calls[0].body.messages[0].content, 'rewrite qwen');
         assert.equal(dom.clickCount, 1);
         assert.equal(dom.button.dataset.sirRule, 'qwen');
+        assert.match(dom.lastClick.link, /^A realistic cinematic photo/);
+        assert.equal(dom.lastClick.link, dom.button.dataset.link);
+        assert.equal('change' in dom.lastClick, false, 'auto reroute click must not carry a stale dataset.change');
+        assert.equal('video' in dom.lastClick, false);
+        assert.equal('activeMode' in dom.lastClick, false);
+        assert.equal(dom.lastClick.requestId, 'req-auto-0');
+        assert.equal(dom.lastClick.sirInternalClick, '1');
+        assert.equal('sirInternalClick' in dom.button.dataset, false);
+        assert.equal(dom.button.textContent, '生成图片');
         assert.equal(saved >= 1, true);
         const record = message.extra.stImageRouter.blocks['0:0'];
         assert.equal(record.stage, 'base');
@@ -415,6 +472,10 @@ test('processMessage auto flow: active base skips Router, rewrites, stores decis
         assert.equal(pending.ruleId, 'qwen');
         assert.equal(pending.targetProfile, 'qwen');
         assert.equal(pending.routeStage, 'base');
+        assert.equal(pending.fixedPositive, 'cinematic, best quality');
+        assert.equal(pending.fixedPositiveEnd, 'sharp focus');
+        assert.equal(pending.fixedNegative, 'deformed, lowres');
+        assert.equal(pending.useHostNegative, false);
     } finally {
         dom.restore();
     }

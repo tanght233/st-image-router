@@ -11,6 +11,8 @@ SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面
 - **规则集与 v3 配置**：多规则集及 JSON 导入导出保留能力卡、结构化 `match`、硬覆盖 `override`、基底短板 `baseReject`；旧配置加载后默认 `routingMode: "rule"`，无命中时 v3 按最终兜底规则或第一条可用规则处理（`fallback.lastResort`），不再把该图按钮留在未命中状态。
 - **三阶段 / 全流程路由**：阶段 1 硬覆盖（如画面文字非空 → Qwen）在四种模式下均生效；`hybrid` 下阶段 2 角色/会话基底直接放行，不调用 Router LLM；阶段 3 调用独立快速 Router LLM，以能力卡片做白名单 JSON 选择，失败/超时/非法输出自动降级到增强规则引擎 → `fallbackRuleId`。另有 **`llm_full` 全流程 LLM**：不用基底和 Router，让 Rewriter 模型一次读完整画面、能力卡与各规则 `promptRule`，直接返回 `{ruleId, reason, prompt}`；规则 id、JSON 或提示词格式校验失败时降级规则引擎 + 普通 Rewriter。硬覆盖命中时仍直接锁规则并用普通 Rewriter。
 - **提示词改写（Rewriter）**：与 Router 分开配置；复用 st-chatu8 的 LLM API 配置，非流式 chat completions，支持并发、缓存、重试与超时配置。Router 输出只决定 ruleId，不会改写或拼接 `promptRule`。
+- **规则级固定正负面提示词**：每条规则可设 `fixedPositive`（固定正面前置）、`fixedPositiveEnd`（固定正面后置）和 `fixedNegative`（固定负面）；最终正面按“前置固定 + Rewriter 主提示词 + 后置固定”拼接，重复的逗号标签会去重；固定负面只作用于本规则，不再把所有模型的全局负面硬套给目标模型。勾选 `useHostNegative` 时，再把宿主当前提示词预设的负面和 `UCP_comfyui` 叠在固定负面之前（适合 Anima 延续宿主 UCP；写实/Qwen 通常关闭）。
+- **原生按钮点击也走路由**：点击聊天里的 st-chatu8 原生“生成图片”按钮时，适配器会拦截并改走当前路由模式（`rule`/`hybrid`/`llm`/`llm_full`），不再绕过 pending 路由让宿主用默认档案 + 全局 `anima` 预设直接出图；适配器自己触发的程序化点击带内部标记，不会被二次拦截。
 - **多图支持**：一条回复多个 `<imgthink>` 块时逐块改写；同消息重复占位符会自动编号为 `__SIR_IMGTHINK_PENDING_1__ … _N__`，避免 st-chatu8 按 `data-link` 去重后只创建一个按钮；思维链中引用的占位符字样不会被误替换。
 - **原生生图**：更新 st-chatu8 原生图片按钮的 `dataset.link` 后点击它；fetch 拦截器按目标档案渲染工作流；最终仍由 st-chatu8 本体接收 ComfyUI 响应、插图并缓存。
 - **设置界面**：智绘姬设置 →「imgthink 适配」：路由模式、最终兜底、Router/改写 LLM 配置、角色卡/会话基底、结构化规则编辑、规则测试器（显示解析字段、阶段、证据与 Router 降级原因；只试生成提示词，不生图）、最近处理日志。
@@ -58,13 +60,15 @@ SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面
      - 能力卡片 `capabilityCard`：2–3 句写给 Router LLM 的适用/不适用边界；
      - 硬覆盖 `override`：条件命中则优先锁定本规则（先于基底与 LLM）；条件为空不启用；
      - 基底短板 `baseReject`：仅在本规则作为 `hybrid` 基底时检查，命中则基底失效并进入阶段 3（本规则被排除出本轮候选，但仍可作为显式最终兜底并记录 forced）；
-     - 目标 ComfyUI 档案：必须是本机 st-chatu8 中实际存在的档案名；
-     - 生图提示词规则 `promptRule`：只作为 Rewriter 的 system prompt，按目标模型的提示词格式编辑；
+      - 目标 ComfyUI 档案：必须是本机 st-chatu8 中实际存在的档案名；
+      - 固定提示词 `fixedPositive` / `fixedPositiveEnd` / `fixedNegative`：本规则专属的固定正面前缀、正面后置和固定负面；留空则不加。Anima 可填 `masterpiece, best quality, score_7, safe` 前置、`best quality, amazing quality, very aesthetic, absurdres` 后置，以及 `worst quality, low quality, score_1, score_2, score_3, artist name` 负面；
+      - `useHostNegative`：勾选后会把宿主当前预设负面和 `UCP_comfyui` 放在本规则固定负面之前；不勾选则只用本规则 `fixedNegative`，避免把 Anima 的 `photo, realism` 等负面套给写实模型/Qwen；
+      - 生图提示词规则 `promptRule`：只作为 Rewriter 的 system prompt，按目标模型的提示词格式编辑；
    - 顶部「关闭 / 开启宿主自动 LLM 生图与自动点击」是可反复切换的按钮：适配器自动处理时建议保持关闭；需要恢复宿主原行为时可再点一次开启；
    - 可用「规则测试器」粘贴一段 imgthink：会按当前路由模式/基底设置执行真实判定（需要时调用 Router 或全流程 LLM），显示全字段、命中阶段、证据、降级原因和试生成结果（不会生图）。
 3. 参考规则集：[`examples/rules.example.json`](examples/rules.example.json)，可在界面「导入」直接导入。其中 `targetProfile` 名称只是示例，导入后需改成你自己的档案名。
 4. 在主聊天预设里加入/启用输出 imgthink + 占位符的模块（参考 [`examples/imgthink-prompt-module.txt`](examples/imgthink-prompt-module.txt)），不要启用旧版直接输出生图提示词的模块。
-5. 正常聊天发送消息，插件会自动完成：硬覆盖检查 →（hybrid）基底直通 → 动态分发（规则 / Router / 全流程 LLM）→ 生成最终提示词（普通模式由 Rewriter 改写，全流程模式已在同一次调用产出）→ 写回消息并保存 → 写入单图决策 → 点击原生按钮 → 按目标档案生图并插图。
+5. 正常聊天发送消息，插件会自动完成：硬覆盖检查 →（hybrid）基底直通 → 动态分发（规则 / Router / 全流程 LLM）→ 生成 Rewriter 主提示词（普通模式由 Rewriter 改写，全流程模式已在同一次调用产出）→ 拦截器按目标规则的固定正负面拼成最终提示词并渲染目标工作流 → 写回消息并保存 → 写入单图决策 → 点击原生按钮 → 按目标档案生图并插图。
 6. 已处理图片下方（`.mes_text` 之外）会出现决策面板：显示规则/阶段/原因，可下拉选择「改用其他规则重画」（只重写当前块并强制调用 Rewriter，不调用 Router），或在有效决策上点击「设为角色基底」。
 
 ## 宿主参数面板补丁（可选）
@@ -112,6 +116,10 @@ node patch-chatu8-host.mjs --restore   # 从备份还原
 | `concurrency` | `2` | 每条消息 LLM 并发数（1–5） |
 | `retries` | `1` | Rewriter 失败重试次数（0–3；Router 失败不重试，直接降级） |
 | `cache` | `true` | 页面内存提示词缓存（最多 300 条） |
+| 规则 `fixedPositive` | `''` | 固定正面前置，拼在 Rewriter 主提示词之前；留空不加 |
+| 规则 `fixedPositiveEnd` | `''` | 固定正面后置，拼在主提示词之后；可放 AQT 等质量标签；留空不加 |
+| 规则 `fixedNegative` | `''` | 该规则专属固定负面；留空则不加 |
+| 规则 `useHostNegative` | `false` | 为 `true` 时在固定负面之前叠加宿主当前预设负面与 `UCP_comfyui`；默认不继承 |
 | `unmatched` / `defaultRuleId` | 旧字段别名 | 仅为兼容旧调用保留；运行时读取/同步 `fallbackRuleId`，界面只编辑 `fallbackRuleId` |
 
 ## 目录结构
@@ -132,7 +140,7 @@ st-image-router/
 │   ├── rules.example.json    # 三条示例链接规则（档案名需按本机修改）
 │   └── imgthink-prompt-module.txt
 ├── docs/routing-pipeline-v3-plan.md  # v3 方案与实施结果
-├── tests/                    # Node 内置测试框架单测（93 项）
+├── tests/                    # Node 内置测试框架单测（96 项）
 ├── CHANGELOG.md
 ├── LICENSE
 └── .github/workflows/tests.yml
@@ -150,7 +158,7 @@ node --test tests/adapter.test.mjs tests/router.test.mjs tests/engine-routing.te
 npm test
 ```
 
-当前 93 项测试覆盖：旧 51 项回归（规则集迁移/选择、占位符、拦截器、工作流模板、宿主补丁等）+ 全字段解析（含旧配置的斜杠/括号/长字段名）、结构化条件与无效正则诊断、v2→v3 迁移、规则集新字段导入导出、三阶段优先级、LLM 白名单校验与故障降级、全流程 LLM 一步模式的 JSON/规则 id/提示词格式校验与降级/缓存、决策持久化/过期、角色会话绑定（真实 `writeExtensionField` 桩）、真实引擎自动流程（含 swipe 同步/竞态取消）与手动指定规则单块重画、外部 AbortSignal 取消、设置页渲染/四种模式卡片/宿主开关/字段处理器持久化、API Key 不泄露。
+当前 96 项测试覆盖：旧 51 项回归（规则集迁移/选择、占位符、拦截器、工作流模板、宿主补丁等）+ 全字段解析（含旧配置的斜杠/括号/长字段名）、结构化条件与无效正则诊断、v2→v3 迁移、规则集新字段导入导出、三阶段优先级、LLM 白名单校验与故障降级、全流程 LLM 一步模式的 JSON/规则 id/提示词格式校验与降级/缓存、规则级固定正负面组合/标签去重/宿主负面 opt-in、默认规则固定提示词一次性迁移、决策持久化/过期、角色会话绑定（真实 `writeExtensionField` 桩）、真实引擎自动流程（含 swipe 同步/竞态取消）与手动指定规则单块重画、外部 AbortSignal 取消、设置页渲染/四种模式卡片/宿主开关/字段处理器持久化、API Key 不泄露。
 
 ## 已知限制
 
@@ -161,6 +169,9 @@ npm test
 - 阶段 2 基底直通只省掉 Router LLM，不省掉 Rewriter；提示词已存在且通过目标规则校验、或命中 Rewriter 缓存时才会跳过改写。
 - Router 是独立的一次 LLM 调用，需要可用的 profile；若 Router 失败会降级规则/兜底并记录错误码，不会中断出图，也不会污染 `promptRule`。
 - 单图手动切模会强制调用 Rewriter 生成目标规则格式的提示词，不能复用旧规则的提示词。
+- 固定提示词在点击生图、拦截器渲染目标工作流时拼接；修改规则中的固定正负面后，需要对图片重新路由/重画才会更新已保存的提示词，不会自动重写历史消息。固定正负面不参与 Router 选模，也不影响 Rewriter 主提示词缓存键。
+- 默认不继承宿主 `yushe[yusheid_comfyui]` 的固定正面或 `UCP_comfyui`；需要时请在规则里填写，或勾选 `useHostNegative`（只叠加负面）。宿主全局正面预设 `AQT_comfyui` 不会自动加到规则固定正面里。
+- 默认三条规则（`sir-rule-qwen-nl` / `sir-rule-realistic-krea2` / `sir-rule-anime-anima`）在新版首次加载配置时会一次性迁移固定提示词默认值（`fixedPromptDefaultsVersion: 1`），界面初始化时自动保存；之后在 UI 里清空这些字段不会再次自动补回。若旧标签页仍用旧内存覆盖 `settings.json`，刷新到新页面后会自动重新迁移并保存。
 - `llm_full` 全流程模式只对动态分发生效：阶段 1 硬覆盖命中时仍直接锁规则并用普通 Rewriter；该模式会把所有候选的能力卡和各组 `promptRule` 一起发给 Rewriter 模型，因此输出提示词容量、耗时与费用都高于独立 Router（后者仅 96 tokens）；任一步校验失败都会回退到规则引擎 + 普通 Rewriter。
 - 多图时需等待同一消息所有块的 LLM 改写完成才开始点击生图。
 - 宿主补丁依赖 st-chatu8 内部函数结构，st-chatu8 大版本更新后请先运行 `--status` / `--apply` 检查。

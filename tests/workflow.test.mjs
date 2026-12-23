@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
     buildPayloadValues,
     collectPlaceholderTokens,
+    composeRulePrompts,
     extractWorkflowPromptFields,
     findPathsByValue,
     getActiveProfileTemplate,
@@ -433,4 +434,51 @@ test('unrecognized placeholder produces warning and stays untouched; all known p
     for (const known of ['%prompt%', '%seed%', '%steps%', '%cfg_scale%', '%width%', '%height%', '%c_quanzhong%', '%c_idquanzhong%', '%c_xijie%', '%c_fenwei%', '%sampler_name%', '%scheduler%', '%vae%', '%clip%', '%ipa%', '%comfyuicankaotupian%', '%inpaint_image%', '%inpaint_mask%', '%inpaint_denoise%', '%inpaint_positive%', '%inpaint_negative%']) {
         assert.equal(text.includes(known), false, `known placeholder not replaced: ${known}`);
     }
+});
+
+test('composeRulePrompts composes per-rule fixed positive/negative prompts and removes duplicate tags', () => {
+    const anima = composeRulePrompts({
+        prompt: 'masterpiece, best quality, 1girl, solo, blue eyes',
+        fixedPositive: 'masterpiece, best quality, score_7, safe',
+        fixedPositiveEnd: 'best quality, amazing quality, very aesthetic, absurdres',
+        fixedNegative: 'worst quality, low quality, score_1, score_2, score_3, artist name',
+        hostNegative: 'bad anatomy, lowres',
+    });
+    assert.equal(anima.positive, 'masterpiece, best quality, score_7, safe, 1girl, solo, blue eyes, amazing quality, very aesthetic, absurdres');
+    assert.equal(anima.negative, 'bad anatomy, lowres, worst quality, low quality, score_1, score_2, score_3, artist name');
+
+    // No fixed positive parts -> main prompt is left byte-for-byte (after trim).
+    const plain = composeRulePrompts({ prompt: '  A photorealistic portrait, soft window light.  ' });
+    assert.deepEqual(plain, { positive: 'A photorealistic portrait, soft window light.', negative: '' });
+
+    // Per-rule fixed negative only; host UCP is not inherited unless opted in.
+    const qwen = composeRulePrompts({
+        prompt: 'A cinematic poster with Chinese title text.',
+        fixedPositive: '',
+        fixedPositiveEnd: '',
+        fixedNegative: '',
+        hostNegative: '',
+    });
+    assert.equal(qwen.positive, 'A cinematic poster with Chinese title text.');
+    assert.equal(qwen.negative, '');
+
+    const withHost = composeRulePrompts({
+        prompt: 'A quiet forest.',
+        fixedPositive: 'cinematic, masterpiece',
+        fixedPositiveEnd: 'sharp focus',
+        fixedNegative: 'ugly, blurry',
+        hostNegative: 'bad anatomy, lowres',
+    });
+    assert.equal(withHost.positive, 'cinematic, masterpiece, A quiet forest., sharp focus');
+    assert.equal(withHost.negative, 'bad anatomy, lowres, ugly, blurry');
+
+    // Case-insensitive dedup and empty pieces.
+    const dedup = composeRulePrompts({
+        prompt: 'Best Quality, 1boy, Best Quality, solo',
+        fixedPositive: 'best quality, score_7',
+        fixedPositiveEnd: '',
+        fixedNegative: 'LOWRES, lowres',
+    });
+    assert.equal(dedup.positive, 'best quality, score_7, 1boy, solo');
+    assert.equal(dedup.negative, 'LOWRES');
 });

@@ -354,6 +354,22 @@ function ruleHtml(rule, index) {
           <span class="sir2-field-label">目标 ComfyUI 档案</span>
           <select data-rule-field="targetProfile">${profileOptions(st, rule.targetProfile)}</select>
         </label>
+        <div class="sir2-field-full sir2-cond-title"><b>固定提示词（本规则专属）</b> <span class="sir2-field-hint">最终正面 = 固定正面前置 + Rewriter 主提示词 + 固定正面后置；固定负面只用于本规则；重复标签会自动去重，留空则不加</span></div>
+        <label class="sir2-field sir2-field-full">
+          <span class="sir2-field-label">固定正面（前置） <span class="sir2-field-hint">逗号分隔标签，拼在 Rewriter 主提示词前面；例如 Anima 的 masterpiece, best quality, score_7, safe</span></span>
+          <textarea class="sir2-mono" data-rule-field="fixedPositive" rows="2" spellcheck="false" placeholder="masterpiece, best quality, score_7, safe">${escapeHtml(rule.fixedPositive || '')}</textarea>
+        </label>
+        <label class="sir2-field sir2-field-full">
+          <span class="sir2-field-label">固定正面（后置） <span class="sir2-field-hint">拼在主提示词后面，可放 AQT 等质量标签；留空不加</span></span>
+          <textarea class="sir2-mono" data-rule-field="fixedPositiveEnd" rows="2" spellcheck="false" placeholder="best quality, amazing quality, very aesthetic, absurdres">${escapeHtml(rule.fixedPositiveEnd || '')}</textarea>
+        </label>
+        <label class="sir2-field sir2-field-full">
+          <span class="sir2-field-label">固定负面 <span class="sir2-field-hint">该规则的固定负面；留空则不加；写实/Qwen 等没有强制负面的模型可留空</span></span>
+          <textarea class="sir2-mono" data-rule-field="fixedNegative" rows="2" spellcheck="false" placeholder="worst quality, low quality, score_1, score_2, score_3, artist name">${escapeHtml(rule.fixedNegative || '')}</textarea>
+        </label>
+        <label class="sir2-field sir2-field-full">
+          <span class="sir2-field-label"><span class="sir2-check-inline"><input type="checkbox" data-rule-field="useHostNegative"${rule.useHostNegative ? ' checked' : ''}><span>叠加宿主全局负面</span></span> <span class="sir2-field-hint">开启后在本规则固定负面之前加上宿主当前预设负面和 UCP_comfyui；Anima 可开启，写实/Qwen 通常关闭</span></span>
+        </label>
         <label class="sir2-field sir2-field-full">
           <span class="sir2-field-label">生图提示词规则 <span class="sir2-field-hint">人类可直接编辑；作为 LLM 的 system prompt</span></span>
           <textarea class="sir2-prompt-rule sir2-mono" data-rule-field="promptRule" rows="9" spellcheck="false">${escapeHtml(rule.promptRule || '')}</textarea>
@@ -700,6 +716,10 @@ function setRuleField(target) {
     else if (key === 'regex') rule.regex = parseLineList(target.value);
     else if (key === 'name') rule.name = String(target.value);
     else if (key === 'targetProfile') rule.targetProfile = String(target.value || '').trim();
+    else if (key === 'fixedPositive') rule.fixedPositive = String(target.value || '');
+    else if (key === 'fixedPositiveEnd') rule.fixedPositiveEnd = String(target.value || '');
+    else if (key === 'fixedNegative') rule.fixedNegative = String(target.value || '');
+    else if (key === 'useHostNegative') rule.useHostNegative = Boolean(target.checked);
     else if (key === 'promptRule') rule.promptRule = String(target.value);
     else if (key === 'capabilityCard') rule.capabilityCard = String(target.value || '').trim();
     else if (key === 'override.reason') {
@@ -1174,7 +1194,15 @@ function scheduleEnsure() {
 export function initRouterUI() {
     if (initialized || typeof document === 'undefined') return;
     initialized = true;
-    getSettings(getCtx());
+    const ctx = getCtx();
+    const rawCfg = ctx?.extensionSettings?.[SETTINGS_KEY];
+    const needsFixedPromptDefaultsSave = Boolean(rawCfg && typeof rawCfg === 'object'
+        && Number(rawCfg.fixedPromptDefaultsVersion || 0) < 1);
+    const normalizedCfg = getSettings(ctx);
+    if (needsFixedPromptDefaultsSave && ctx?.extensionSettings) {
+        ctx.extensionSettings[SETTINGS_KEY] = normalizedCfg;
+        try { ctx.saveSettingsDebounced?.(); } catch { /* ignore */ }
+    }
     observer = new MutationObserver(() => scheduleEnsure());
     observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
     scheduleEnsure();

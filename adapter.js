@@ -27,6 +27,29 @@ export const MAX_LOGS = 160;
 export const MAX_PROCESSED_LOGS = 80;
 export const RULE_SET_EXPORT_FORMAT = 'st-image-router-ruleset';
 export const SETTINGS_VERSION = 3;
+const FIXED_PROMPT_DEFAULTS_VERSION = 1;
+// One-time migration defaults for the bundled default rule set. Once the
+// marker is persisted, clearing a field in the UI stays cleared.
+const FIXED_PROMPT_RULE_DEFAULTS = Object.freeze({
+    'sir-rule-qwen-nl': Object.freeze({
+        fixedPositive: '',
+        fixedPositiveEnd: '',
+        fixedNegative: '',
+        useHostNegative: false,
+    }),
+    'sir-rule-realistic-krea2': Object.freeze({
+        fixedPositive: '',
+        fixedPositiveEnd: '',
+        fixedNegative: '',
+        useHostNegative: false,
+    }),
+    'sir-rule-anime-anima': Object.freeze({
+        fixedPositive: 'masterpiece, best quality, score_7, safe',
+        fixedPositiveEnd: 'best quality, amazing quality, very aesthetic, absurdres',
+        fixedNegative: 'worst quality, low quality, score_1, score_2, score_3, artist name',
+        useHostNegative: true,
+    }),
+});
 export const DECISION_STORAGE_KEY = 'stImageRouter';
 export const EMPTY_FIELD_SENTINELS = Object.freeze([
     '无', '无文字', '没有', '暂无', '不适用', 'none', 'n/a', 'na', 'null', 'nil', '-', '—',
@@ -271,6 +294,10 @@ export function normalizeRule(raw, index = 0) {
         override: normalizeRuleGuard(input.override),
         baseReject: normalizeRuleGuard(input.baseReject),
         targetProfile: String(input.targetProfile || '').trim(),
+        fixedPositive: String(input.fixedPositive || '').trim(),
+        fixedPositiveEnd: String(input.fixedPositiveEnd || '').trim(),
+        fixedNegative: String(input.fixedNegative || '').trim(),
+        useHostNegative: input.useHostNegative === true || input.useHostNegative === 'true',
         promptRule: String(input.promptRule || ''),
     };
 }
@@ -303,6 +330,10 @@ export function serializeRuleSet(ruleSet) {
             override: serializeRuleGuard(rule.override),
             baseReject: serializeRuleGuard(rule.baseReject),
             targetProfile: rule.targetProfile,
+            fixedPositive: rule.fixedPositive,
+            fixedPositiveEnd: rule.fixedPositiveEnd,
+            fixedNegative: rule.fixedNegative,
+            useHostNegative: rule.useHostNegative,
             promptRule: rule.promptRule,
         })),
     };
@@ -358,6 +389,7 @@ export function createDefaultAdapterSettings() {
     const defaultRuleSet = { id: 'set-default', name: '默认规则集', rules: [] };
     return {
         version: SETTINGS_VERSION,
+        fixedPromptDefaultsVersion: FIXED_PROMPT_DEFAULTS_VERSION,
         enabled: false,
         matchFields: ['画风判断', '画风锁'],
         ruleSets: [defaultRuleSet],
@@ -393,6 +425,8 @@ export function normalizeAdapterSettings(raw) {
     const llmInput = input.llm && typeof input.llm === 'object' ? input.llm : {};
     const routerLlmInput = input.routerLlm && typeof input.routerLlm === 'object' ? input.routerLlm : {};
     const isV3 = Number(input.version) === SETTINGS_VERSION;
+    const inputFixedDefaultsVersion = Number(input.fixedPromptDefaultsVersion) || 0;
+    const applyFixedPromptDefaults = inputFixedDefaultsVersion < FIXED_PROMPT_DEFAULTS_VERSION;
     // v3 makes fallbackRuleId the source of truth. v2 keeps its original
     // semantics: unmatched='fallback' uses defaultRuleId, unmatched='skip'
     // leaves the block unmatched (so it must not suddenly start falling back).
@@ -420,8 +454,19 @@ export function normalizeAdapterSettings(raw) {
         activeSet = ruleSets[0];
         activeRuleSetId = activeSet.id;
     }
+    if (applyFixedPromptDefaults) {
+        for (const set of ruleSets) {
+            for (const rule of set.rules || []) {
+                const preset = FIXED_PROMPT_RULE_DEFAULTS[rule.id];
+                if (!preset) continue;
+                const hasAnyFixedField = Boolean(rule.fixedPositive || rule.fixedPositiveEnd || rule.fixedNegative || rule.useHostNegative);
+                if (!hasAnyFixedField) Object.assign(rule, preset);
+            }
+        }
+    }
     return {
         version: SETTINGS_VERSION,
+        fixedPromptDefaultsVersion: FIXED_PROMPT_DEFAULTS_VERSION,
         enabled: input.enabled === true || input.enabled === 'true',
         matchFields: rawMatchFields,
         ruleSets,
