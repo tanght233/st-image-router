@@ -4,6 +4,7 @@ import {
     registerPendingRoute,
     clearPendingRoutes,
     takePendingRouteForPrompt,
+    canonicalizePromptForMatch,
     planAdapterRequest,
     createPromptAdapterFetch,
     ROUTED_MODEL_MAP_KEY,
@@ -60,6 +61,72 @@ test('registerPendingRoute shares the routed model map used by the st-chatu8 hos
         ruleName: '动漫→Anima',
     });
     assert.equal(globalThis[ROUTED_MODEL_MAP_KEY]['A prompt with spaces'], 'anima-base-v1.0.safetensors');
+    delete globalThis[ROUTED_MODEL_MAP_KEY];
+});
+
+test('pending route + model map tolerate st-chatu8 normalizePromptTag punctuation conversion', () => {
+    clearPendingRoutes();
+    delete globalThis[ROUTED_MODEL_MAP_KEY];
+    const llmPrompt = '杰作，最佳质量，动漫风格，赛璐璐上色，1girl，单人，蓝色眼睛，白色《T恤》';
+    const hostPrompt = '杰作,最佳质量,动漫风格,赛璐璐上色,1girl,单人,蓝色眼睛,白色<T恤>, best quality, amazing quality';
+    assert.equal(
+        canonicalizePromptForMatch(llmPrompt),
+        '杰作,最佳质量,动漫风格,赛璐璐上色,1girl,单人,蓝色眼睛,白色<T恤>',
+    );
+    registerPendingRoute({
+        prompt: llmPrompt,
+        targetProfile: '20_Anima_基础_turbo8步',
+        model: 'anima-base-v1.0.safetensors',
+        ruleId: 'sir-rule-anime-anima',
+        ruleName: '二次元/动漫 → Anima（标签型）',
+        messageId: 2,
+        blockIndex: 1,
+    });
+    // registerRoutedModel must use the same canonical key the host patch will look up.
+    assert.equal(
+        globalThis[ROUTED_MODEL_MAP_KEY]['杰作,最佳质量,动漫风格,赛璐璐上色,1girl,单人,蓝色眼睛,白色<T恤>'],
+        'anima-base-v1.0.safetensors',
+    );
+    const taken = takePendingRouteForPrompt(hostPrompt);
+    assert.ok(taken, 'pending route should match host-normalized prompt');
+    assert.equal(taken.targetProfile, '20_Anima_基础_turbo8步');
+    assert.equal(taken.blockIndex, 1);
+    assert.equal(takePendingRouteForPrompt(hostPrompt), null, 'pending route consumed');
+    delete globalThis[ROUTED_MODEL_MAP_KEY];
+});
+
+test('rewrites a request whose LLM answer uses fullwidth punctuation instead of falling back to the host worker', () => {
+    clearPendingRoutes();
+    globalThis[ROUTED_MODEL_MAP_KEY] = {};
+    const st = makeStSettings();
+    const llmPrompt = '杰作，最佳质量，动漫风格，1girl，单人，蓝色眼睛';
+    const hostPrompt = '杰作,最佳质量,动漫风格,1girl,单人,蓝色眼睛, best quality, amazing quality, very aesthetic, absurdres';
+    const graph = makeGraph(st.worker, hostPrompt);
+    registerPendingRoute({
+        prompt: llmPrompt,
+        targetProfile: 'anima',
+        model: 'anima-fixture-base.safetensors',
+        ruleId: 'sir-rule-anime-anima',
+        ruleName: '二次元/动漫 → Anima（标签型）',
+        messageId: 2,
+        blockIndex: 1,
+    });
+    const plan = planAdapterRequest({
+        urlStr: 'http://127.0.0.1:8000/api/sd/comfy/generate',
+        method: 'POST',
+        bodyText: jiuguanBody(graph),
+        originStack: 'startGenerationProcess',
+        stSettings: st,
+        adapterSettings: enabled,
+    });
+    assert.equal(plan.action, 'rewrite');
+    assert.equal(plan.record.targetProfile, 'anima');
+    assert.equal(plan.record.model, 'anima-fixture-base.safetensors');
+    const inner = JSON.parse(JSON.parse(plan.bodyText).prompt);
+    const outGraph = inner.prompt;
+    const model = Object.values(outGraph).find((n) => n?.inputs?.unet_name)?.inputs?.unet_name;
+    assert.equal(model, 'anima-fixture-base.safetensors');
+    assert.equal(takePendingRouteForPrompt(llmPrompt), null, 'pending route consumed');
     delete globalThis[ROUTED_MODEL_MAP_KEY];
 });
 

@@ -67,7 +67,7 @@ export function registerPendingRoute(entry) {
  */
 function registerRoutedModel(prompt, model) {
     try {
-        const key = normalizeForMatch(prompt);
+        const key = canonicalizePromptForMatch(prompt);
         const value = String(model ?? '').trim();
         if (!key || !value) return;
         if (!globalThis[ROUTED_MODEL_MAP_KEY] || typeof globalThis[ROUTED_MODEL_MAP_KEY] !== 'object') {
@@ -94,12 +94,29 @@ function normalizeForMatch(text) {
     return String(text ?? '').replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * st-chatu8 runs normalizePromptTag() on the button's data-link before building
+ * the ComfyUI request: newlines are removed, 《》 become <>, and fullwidth
+ * ，；： become ASCII ,;: . The prompt registered here is the raw LLM output,
+ * so both sides must be canonicalized the same way or a perfectly valid
+ * route (e.g. Chinese punctuation in an LLM answer) silently falls through to
+ * the host's top-level worker/MODEL_NAME.
+ */
+export function canonicalizePromptForMatch(text) {
+    return normalizeForMatch(text)
+        .replaceAll('《', '<')
+        .replaceAll('》', '>')
+        .replace(/，/g, ',')
+        .replace(/；/g, ';')
+        .replace(/：/g, ':');
+}
+
 /** Consume the oldest pending target whose prompt is carried by the host graph. */
 export function takePendingRouteForPrompt(prompt) {
-    const norm = normalizeForMatch(prompt);
+    const norm = canonicalizePromptForMatch(prompt);
     if (!norm) return null;
     for (let i = 0; i < pendingRoutes.length; i += 1) {
-        const candidate = normalizeForMatch(pendingRoutes[i].prompt);
+        const candidate = canonicalizePromptForMatch(pendingRoutes[i].prompt);
         if (!candidate) continue;
         if (norm === candidate || norm.includes(candidate)) {
             const [entry] = pendingRoutes.splice(i, 1);

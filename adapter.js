@@ -530,7 +530,22 @@ export function cleanLlmOutput(raw) {
     return text;
 }
 
-export function validateGeneratedPrompt(prompt) {
+/**
+ * Whether a rule's promptRule explicitly demands English output without an
+ * in-image original-language text exception. Rules that ask for English but
+ * mention 画面文字 / 原文文字 (e.g. Qwen poster typography) are exempt so the
+ * text that must be rendered on the image may stay in its original script.
+ */
+export function ruleRequiresEnglishOnly(rule) {
+    const promptRule = String(rule?.promptRule || '');
+    if (!promptRule.includes('英文')) return false;
+    if (/画面文字|原文文字|原文/.test(promptRule)) return false;
+    return true;
+}
+
+const CJK_SCRIPT_PATTERN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+
+export function validateGeneratedPrompt(prompt, rule = null) {
     const text = String(prompt ?? '').trim();
     if (!text) return { ok: false, error: 'LLM 返回了空提示词' };
     if (text.length < 8) return { ok: false, error: `LLM 提示词过短（${text.length} 字符）` };
@@ -540,6 +555,9 @@ export function validateGeneratedPrompt(prompt) {
     }
     if (text.includes('```') || text.includes('${')) {
         return { ok: false, error: 'LLM 输出包含代码块或未展开的槽位调用串，已拒绝' };
+    }
+    if (rule && ruleRequiresEnglishOnly(rule) && CJK_SCRIPT_PATTERN.test(text)) {
+        return { ok: false, error: '规则要求输出英文提示词/标签，但结果包含中文、日文等 CJK 字符，已拒绝' };
     }
     return { ok: true, prompt: text };
 }

@@ -23,6 +23,7 @@ import {
     buildLlmMessages,
     cleanLlmOutput,
     validateGeneratedPrompt,
+    ruleRequiresEnglishOnly,
     extractOpenAiContent,
     makeCacheKey,
     appendAdapterLog,
@@ -265,6 +266,33 @@ test('cleanLlmOutput and validateGeneratedPrompt enforce a plain single prompt',
     assert.equal(validateGeneratedPrompt('```bad```').ok, false);
     assert.equal(validateGeneratedPrompt('keep ${"name":"x"}$').ok, false);
     assert.equal(validateGeneratedPrompt('x'.repeat(6001)).ok, false);
+});
+
+test('English rules reject Chinese tag output; Qwen poster text exception still passes', () => {
+    const animaRule = {
+        promptRule: '你是 Anima 动漫插画模型的生图提示词编译器。只输出一行英文逗号分隔的简洁标签/短语（Danbooru 风格 tag prompt）。',
+    };
+    const kreaRule = {
+        promptRule: '写实模型的英文自然语言生图提示词转写器。只输出一段英文自然语言画面描述。',
+    };
+    const qwenRule = {
+        promptRule: 'Qwen-Image-2.1 的英文自然语言生图提示词转写器。除需要渲染在画面上的原文文字外，其余描述一律使用英文；若包含海报设计或「画面文字」字段，按原文准确保留画面文字。',
+    };
+    assert.equal(ruleRequiresEnglishOnly(animaRule), true);
+    assert.equal(ruleRequiresEnglishOnly(kreaRule), true);
+    assert.equal(ruleRequiresEnglishOnly(qwenRule), false);
+    assert.equal(ruleRequiresEnglishOnly({ promptRule: '输出中文标签' }), false);
+
+    const chineseTags = '杰作，最佳质量，动漫风格，赛璐璐上色，干净线稿，1girl，单人，黑色头发，蓝色眼睛';
+    const rejected = validateGeneratedPrompt(chineseTags, animaRule);
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /英文|CJK/);
+    assert.equal(validateGeneratedPrompt(chineseTags, kreaRule).ok, false);
+    assert.equal(validateGeneratedPrompt('masterpiece, best quality, anime style, cel shading, 1girl, solo, blue eyes', animaRule).ok, true);
+    // Qwen may carry the text that must be rendered on a poster; English rules do not get this exemption.
+    const posterPrompt = 'A minimal exhibition poster displaying the text 新品发布会 in bold red typography.';
+    assert.equal(validateGeneratedPrompt(posterPrompt, qwenRule).ok, true);
+    assert.equal(validateGeneratedPrompt(posterPrompt, kreaRule).ok, false);
 });
 
 test('OpenAI content extraction and cache keys behave correctly', () => {

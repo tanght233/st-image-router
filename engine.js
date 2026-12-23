@@ -178,7 +178,8 @@ export async function generatePromptForRule({
     if (useCache && cfg.cache && cacheKey && promptCache.has(cacheKey)) {
         return { prompt: promptCache.get(cacheKey), cached: true, attempts: 0 };
     }
-    const messages = buildLlmMessages({ rule, imgthink });
+    const baseMessages = buildLlmMessages({ rule, imgthink });
+    let messages = baseMessages;
     let lastError = null;
     const attempts = Math.max(1, (cfg.retries || 0) + 1);
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -186,8 +187,22 @@ export async function generatePromptForRule({
             if (typeof onAttempt === 'function') onAttempt(attempt);
             const result = await callChatCompletions({ profile, messages, llmSettings: cfg.llm, fetchImpl });
             const cleaned = cleanLlmOutput(result.content);
-            const valid = validateGeneratedPrompt(cleaned);
-            if (!valid.ok) throw new Error(`${valid.error}（finish_reason=${result.finishReason || 'unknown'}）`);
+            const valid = validateGeneratedPrompt(cleaned, rule);
+            if (!valid.ok) {
+                if (attempt < attempts) {
+                    // Feed the rejected answer back so the retry can correct
+                    // language/format mistakes (e.g. Chinese tags for Anima).
+                    messages = [
+                        ...baseMessages,
+                        { role: 'assistant', content: String(result.content ?? '').slice(0, 4000) },
+                        {
+                            role: 'user',
+                            content: `上一次输出未通过校验：${valid.error}。请严格按系统规则重新生成，只输出最终生图提示词原文，不要解释。`,
+                        },
+                    ];
+                }
+                throw new Error(`${valid.error}（finish_reason=${result.finishReason || 'unknown'}）`);
+            }
             if (cfg.cache && cacheKey) {
                 promptCache.set(cacheKey, valid.prompt);
                 if (promptCache.size > 300) {
