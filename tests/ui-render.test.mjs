@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { normalizeAdapterSettings, conditionHasCriteria } from '../adapter.js';
+import { __test__ } from '../ui.js';
+import { makeFixture } from './fixtures.js';
+
+function makeCtx() {
+    const st = makeFixture().st;
+    st.llm_profiles = {
+        '默认': { api_url: 'http://llm.test/v1', model: 'writer-model', api_key: 'secret' },
+        '快速路由': { api_url: 'http://llm.test/v1', model: 'router-model', api_key: 'secret' },
+    };
+    const cfg = normalizeAdapterSettings({
+        version: 3,
+        enabled: true,
+        routingMode: 'hybrid',
+        fallbackRuleId: 'qwen',
+        routerLlm: { profile: '快速路由', maxTokens: 96, temperature: 0, timeoutMs: 4000 },
+        llm: { profile: '默认', maxTokens: 4096, temperature: 0.4, timeoutMs: 120000 },
+        rules: [
+            {
+                id: 'qwen', name: 'Qwen 主规则', enabled: true, priority: 100, targetProfile: 'qwen', promptRule: 'qwen rewrite rule', capabilityCard: '中文海报排版；不擅长硬核 R18',
+                match: { fields: ['画风判断'], anyOf: ['写实', '海报'] },
+                override: { when: { fieldsNonEmpty: ['画面文字'] }, reason: '画面含文字排版' },
+                baseReject: { when: { fields: ['服装', '动作'], anyOf: ['硬核', 'R18'] }, reason: '基底不适合硬核 R18' },
+            },
+            {
+                id: 'krea', name: 'Krea NSFW', enabled: true, priority: 120, targetProfile: 'krea2', promptRule: 'krea rewrite rule', capabilityCard: '硬核写实 R18',
+                match: { fields: ['画风判断'], allOf: [['写实', '真人'], ['硬核', 'R18']], exclude: ['二次元'] },
+            },
+            {
+                id: 'anima', name: 'Anima 动漫', enabled: true, priority: 80, targetProfile: 'anima', promptRule: 'anima rewrite rule', capabilityCard: '日系二次元',
+                match: { fields: ['画风判断'], anyOf: ['二次元', '赛璐璐'] },
+            },
+        ],
+    });
+    const ctx = {
+        extensionSettings: {
+            'st-image-router': cfg,
+            'st-chatu8': st,
+        },
+        characters: [{ name: 'Aria', data: { extensions: { 'st-image-router': { baseRuleId: 'qwen' } } } }],
+        characterId: 0,
+        chatId: 'chat-ui',
+        chatMetadata: { 'st-image-router': { baseMode: 'rule', baseRuleId: 'krea' } },
+        saveSettingsDebounced() {},
+        saveMetadata() {},
+    };
+    ctx.writtenExtensions = [];
+    ctx.writeExtensionField = async (characterId, key, value) => {
+        ctx.writtenExtensions.push({ characterId, key, value });
+    };
+    return ctx;
+}
+
+test('buildPaneHtml renders v3 global routing settings, base binding and expanded structured rule editor', () => {
+    const ctx = makeCtx();
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    __test__.expandedRuleIds.add('qwen');
+    try {
+        const html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /data-global="routingMode"/);
+        assert.match(html, /<input type="radio" name="sir2-routing-mode" data-global="routingMode" value="hybrid" checked>/);
+        assert.match(html, /只按规则选模型/);
+        assert.match(html, /基底优先，异常再智能选/);
+        assert.match(html, /每张图都让 AI 选模型/);
+        assert.match(html, /全流程 LLM：一步选模 \+ 写词/);
+        assert.match(html, /不调用 Router 小模型，也不用基底/);
+        assert.match(html, /只负责“选哪个模型”/);
+        assert.match(html, /负责把 imgthink 写成生图提示词/);
+        assert.match(html, /当前生效<\/span>基底优先（推荐）/);
+        assert.match(html, /高级：旧规则默认匹配字段/);
+        assert.match(html, /data-global="fallbackRuleId"/);
+        assert.match(html, /<option value="qwen" selected>Qwen 主规则/);
+        assert.match(html, /data-global="routerLlm\.profile"/);
+        assert.match(html, /<option value="快速路由" selected>/);
+        assert.match(html, /data-global="routerLlm\.maxTokens"/);
+        assert.match(html, /data-global="routerLlm\.timeoutMsSec"/);
+        assert.match(html, /data-global="routerLlm\.temperature"/);
+        assert.equal(html.includes('data-global="unmatched"'), false);
+        assert.equal(html.includes('data-global="defaultRuleId"'), false);
+
+        assert.match(html, /data-binding="character-base"/);
+        assert.match(html, /data-binding="chat-base"/);
+        assert.match(html, /<option value="rule:krea" selected>本会话固定：Krea NSFW/);
+        assert.match(html, /当前生效基底：「Krea NSFW」/);
+        assert.match(html, /来源：当前会话/);
+
+        // Expanded rule editor exposes capability card, structured match and both guards.
+        assert.match(html, /data-rule-field="capabilityCard"/);
+        assert.match(html, /data-rule-field="match\.fields"/);
+        assert.match(html, /data-rule-field="match\.allOf"/);
+        assert.match(html, /data-rule-field="match\.anyOf"/);
+        assert.match(html, /data-rule-field="match\.exclude"/);
+        assert.match(html, /data-rule-field="match\.fieldsNonEmpty"/);
+        assert.match(html, /data-rule-field="override\.when\.fieldsNonEmpty"/);
+        assert.match(html, /data-rule-field="override\.when\.fields"/);
+        assert.match(html, /data-rule-field="override\.reason"/);
+        assert.match(html, /data-rule-field="baseReject\.when\.fields"/);
+        assert.match(html, /data-rule-field="baseReject\.reason"/);
+        assert.match(html, /画面含文字排版/);
+        assert.match(html, /基底不适合硬核 R18/);
+        assert.match(html, /硬核 R18/);
+        assert.equal(html.includes('secret'), false, 'API keys must never be rendered in the settings pane');
+    } finally {
+        __test__.expandedRuleIds.clear();
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});
+
+test('buildPaneHtml surfaces invalid base binding and hybrid fallback warnings without throwing', () => {
+    const ctx = makeCtx();
+    const cfg = normalizeAdapterSettings({ ...ctx.extensionSettings['st-image-router'], fallbackRuleId: 'deleted-rule', routingMode: 'hybrid' });
+    ctx.extensionSettings['st-image-router'] = cfg;
+    ctx.chatMetadata['st-image-router'] = { baseMode: 'rule', baseRuleId: 'deleted-rule' };
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        const html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /本会话引用的规则已不存在：deleted-rule/);
+        assert.match(html, /基底失效/);
+        assert.match(html, /规则「deleted-rule」不在当前规则集中/);
+        assert.match(html, /没有有效的最终兜底规则/);
+        assert.match(html, /当前规则集已无此规则/);
+    } finally {
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});
+
+test('UI field handlers persist structured match/guards, router settings and bindings', async () => {
+    const ctx = makeCtx();
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    const ruleTarget = (ruleId, field, value, type = 'textarea') => ({
+        dataset: { ruleField: field },
+        value,
+        type,
+        closest(selector) {
+            return selector === '.sir2-rule' ? { dataset: { ruleId } } : null;
+        },
+    });
+    const globalTarget = (field, value, type = 'select-one') => ({
+        dataset: { global: field },
+        value,
+        type,
+        checked: false,
+    });
+    const bindingTarget = (binding, value) => ({ dataset: { binding }, value });
+    const getRule = (id) => ctx.extensionSettings['st-image-router'].rules.find((rule) => rule.id === id);
+    try {
+        __test__.setRuleField(ruleTarget('qwen', 'match.allOf', '写实 || 真人\n硬核 || R18'));
+        let qwen = getRule('qwen');
+        assert.deepEqual(qwen.match.allOf, [['写实', '真人'], ['硬核', 'R18']]);
+        assert.deepEqual(qwen.keywords, []);
+        assert.deepEqual(qwen.regex, [], 'editing structured match clears stale legacy keyword/regex arrays');
+        assert.deepEqual(qwen.match.anyOf, ['写实', '海报'], 'untouched condition groups are preserved');
+
+        __test__.setRuleField(ruleTarget('qwen', 'match.exclude', '二次元\n赛璐璐'));
+        __test__.setRuleField(ruleTarget('qwen', 'match.fieldsNonEmpty', '画面文字'));
+        __test__.setRuleField(ruleTarget('qwen', 'match.fields', '画风判断\n服装'));
+        qwen = getRule('qwen');
+        assert.deepEqual(qwen.match.exclude, ['二次元', '赛璐璐']);
+        assert.deepEqual(qwen.match.fieldsNonEmpty, ['画面文字']);
+        assert.deepEqual(qwen.match.fields, ['画风判断', '服装']);
+
+        __test__.setRuleField(ruleTarget('qwen', 'override.when.fieldsNonEmpty', '画面文字\n招牌'));
+        __test__.setRuleField(ruleTarget('qwen', 'override.reason', '文字排版需要 Qwen'));
+        qwen = getRule('qwen');
+        assert.deepEqual(qwen.override.when.fieldsNonEmpty, ['画面文字', '招牌']);
+        assert.equal(qwen.override.reason, '文字排版需要 Qwen');
+        // Clearing the condition mid-edit keeps the reason so it can be retyped.
+        __test__.setRuleField(ruleTarget('qwen', 'override.when.fieldsNonEmpty', ''));
+        __test__.setRuleField(ruleTarget('qwen', 'override.reason', '文字排版需要 Qwen'));
+        qwen = getRule('qwen');
+        assert.equal(qwen.override.reason, '文字排版需要 Qwen');
+        assert.deepEqual(qwen.override.when.fieldsNonEmpty, []);
+
+        __test__.setRuleField(ruleTarget('qwen', 'baseReject.when.fields', '服装\n动作'));
+        __test__.setRuleField(ruleTarget('qwen', 'baseReject.when.anyOf', '硬核\nR18\n露骨'));
+        __test__.setRuleField(ruleTarget('qwen', 'baseReject.reason', '基底不适合硬核 R18'));
+        qwen = getRule('qwen');
+        assert.deepEqual(qwen.baseReject.when.fields, ['服装', '动作']);
+        assert.deepEqual(qwen.baseReject.when.anyOf, ['硬核', 'R18', '露骨']);
+        assert.equal(qwen.baseReject.reason, '基底不适合硬核 R18');
+
+        __test__.setRuleField(ruleTarget('qwen', 'capabilityCard', '新能力卡片'));
+        assert.equal(getRule('qwen').capabilityCard, '新能力卡片');
+        // Reason-first editing on a rule without a guard must not silently drop it.
+        __test__.setRuleField(ruleTarget('anima', 'override.reason', '先填原因'));
+        assert.equal(getRule('anima').override.reason, '先填原因');
+        assert.equal(conditionHasCriteria(getRule('anima').override.when), false);
+
+        __test__.setGlobalField(globalTarget('routingMode', 'hybrid'));
+        assert.equal(ctx.extensionSettings['st-image-router'].routingMode, 'hybrid');
+        __test__.setGlobalField({ dataset: { global: 'routingMode' }, value: 'rule', type: 'radio', checked: true });
+        assert.equal(ctx.extensionSettings['st-image-router'].routingMode, 'rule', 'mode radio cards persist through the same handler');
+        __test__.setGlobalField({ dataset: { global: 'routingMode' }, value: 'hybrid', type: 'radio', checked: true });
+        assert.equal(ctx.extensionSettings['st-image-router'].routingMode, 'hybrid');
+        __test__.setGlobalField({ dataset: { global: 'routingMode' }, value: 'llm_full', type: 'radio', checked: true });
+        assert.equal(ctx.extensionSettings['st-image-router'].routingMode, 'llm_full');
+        __test__.setGlobalField(globalTarget('fallbackRuleId', 'anima'));
+        let cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.fallbackRuleId, 'anima');
+        assert.equal(cfg.defaultRuleId, 'anima');
+        assert.equal(cfg.unmatched, 'fallback');
+        __test__.setGlobalField(globalTarget('routerLlm.maxTokens', '128'));
+        __test__.setGlobalField(globalTarget('routerLlm.timeoutMsSec', '6'));
+        __test__.setGlobalField(globalTarget('routerLlm.temperature', '0.3'));
+        __test__.setGlobalField(globalTarget('routerLlm.profile', '默认'));
+        cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.routerLlm.maxTokens, 128);
+        assert.equal(cfg.routerLlm.timeoutMs, 6000);
+        assert.equal(cfg.routerLlm.temperature, 0.3);
+        assert.equal(cfg.routerLlm.profile, '默认');
+
+        __test__.setBindingField(bindingTarget('chat-base', 'none'));
+        assert.equal(ctx.chatMetadata['st-image-router'].baseMode, 'none');
+        __test__.setBindingField(bindingTarget('chat-base', 'rule:anima'));
+        assert.deepEqual(ctx.chatMetadata['st-image-router'], { baseMode: 'rule', baseRuleId: 'anima' });
+        await __test__.setBindingField(bindingTarget('character-base', 'krea'));
+        assert.equal(ctx.characters[0].data.extensions['st-image-router'].baseRuleId, 'krea');
+        assert.equal(ctx.writtenExtensions.length, 1);
+        assert.deepEqual(ctx.writtenExtensions[0], {
+            characterId: 0,
+            key: 'st-image-router',
+            value: { baseRuleId: 'krea' },
+        });
+    } finally {
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});
+
+test('llm_full settings card explains one-step mode, mutes Router, and host button toggles both host flags', () => {
+    const ctx = makeCtx();
+    const cfg = normalizeAdapterSettings({ ...ctx.extensionSettings['st-image-router'], routingMode: 'llm_full', fallbackRuleId: 'qwen' });
+    ctx.extensionSettings['st-image-router'] = cfg;
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    const st = ctx.extensionSettings['st-chatu8'];
+    try {
+        let html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /<input type="radio" name="sir2-routing-mode" data-global="routingMode" value="llm_full" checked>/);
+        assert.match(html, /全流程 LLM：一步选模 \+ 写词/);
+        assert.match(html, /格式不符或失败会自动回退规则引擎 \+ 普通 Rewriter/);
+        assert.match(html, /当前选择「全流程 LLM」.*选模和写词合并到 Rewriter 的一次调用中/);
+        assert.match(html, /开启宿主自动 LLM 生图与自动点击/);
+
+        __test__.toggleHostAutoClick();
+        assert.equal(st.autoLLMImageGen, 'true');
+        assert.equal(st.zidongdianji, 'true');
+        assert.equal(st.zidongdianji2, 'true');
+        html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /关闭宿主自动 LLM 生图与自动点击/);
+
+        __test__.toggleHostAutoClick();
+        assert.equal(st.autoLLMImageGen, 'false');
+        assert.equal(st.zidongdianji, 'false');
+        assert.equal(st.zidongdianji2, 'false');
+        html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /开启宿主自动 LLM 生图与自动点击/);
+    } finally {
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});

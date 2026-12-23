@@ -53,7 +53,7 @@ const RULE_ANIME = normalizeRule({
 
 test('default settings and normalization keep human-editable rules/options', () => {
     const d = createDefaultAdapterSettings();
-    assert.equal(d.version, 2);
+    assert.equal(d.version, 3);
     assert.equal(d.enabled, false);
     assert.deepEqual(d.matchFields, ['画风判断', '画风锁']);
     assert.equal(d.concurrency, 2);
@@ -446,7 +446,7 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
     });
     const exported = serializeRuleSet(sourceSet);
     assert.equal(exported.format, RULE_SET_EXPORT_FORMAT);
-    assert.equal(exported.version, 1);
+    assert.equal(exported.version, 2);
     assert.equal(exported.name, '我的规则集');
     assert.equal(exported.rules.length, 2);
     assert.equal(exported.rules[0].id, undefined, 'ids are not exported');

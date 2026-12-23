@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — 路由管线 v3（2026-12-23）
+
+- 新增纯逻辑 `router.js` 与三阶段路由：阶段 1 硬覆盖 `override` / 基底短板 `baseReject`；阶段 2 `hybrid` 角色卡/会话基底直通；阶段 3 独立快速 Router LLM 读能力卡做白名单 JSON 选模，失败自动降级增强规则引擎与最终兜底。
+- `<imgthink>` 全字段解析；结构化条件支持 `fields / allOf / anyOf / exclude / fieldsNonEmpty`；旧关键词/正则规则加载时等价翻译。
+- 配置结构升到 v3：`routingMode / fallbackRuleId / routerLlm / capabilityCard / match / override / baseReject`；v2 的 `unmatched`/`defaultRuleId` 保留为兼容别名。`npm test` 从 51 项增至 93 项。
+- 决策持久化：每图记录 `stage / ruleId / matchedBy / reason / evidence / router / 内容哈希 / model` 到 `message.extra.stImageRouter`，按 swipe:block 隔离并在内容改动后标记过期。
+- 聊天图片决策面板（位于 `.mes_text` 之外，不污染宿主逻辑文本）：显示规则、阶段、原因与过期状态；支持“改用其他规则重画”（只重写该块、强制 Rewriter、不调用 Router）与“设为角色基底”；抽象重写带 swipe/内容哈希竞态取消。
+- 设置页可读性重排：路由模式由长下拉框改为可点选的中文说明卡（「只按规则选模型」/「基底优先，异常再智能选」/「每张图都让 AI 选模型」/「全流程 LLM」），Router 与 Rewriter 拆成两张独立子卡，旧规则默认字段收进「高级」折叠区，并补充基底作用与结果文案。
+- 新增第四种模式 `llm_full`「全流程 LLM：一步选模 + 写词」：由 Rewriter 模型一次读取完整画面、能力卡与各候选 `promptRule`，返回 `{ruleId, reason, prompt}`；校验失败/非法输出自动降级规则引擎 + 普通 Rewriter，复用独立结果缓存。四种模式卡片调整为 2×2；`rule`/`llm_full` 下 Router 卡片置灰说明；设置网格标签统一“标题在上、说明在下”并按行高撑满，任意说明换行时输入框仍底部对齐。
+- 宿主状态按钮改为可反复切换：宿主自动 LLM 生图 / 自动点击任一开启则点击全部关闭，全部关闭时再点全部开启，按钮文字随状态更新。
+- 首次为默认规则集补齐能力卡与保护条件（不改 `promptRule`、正则、启停状态与全局配置）：Qwen 负责文字 override 与硬核 R18 基底短板；Krea2 提升 priority 到 120 并增加硬核写实 override，避免被排在前面的 Qwen 宽正则抢先；Anima 仍停用，仅填能力卡与可在启用后生效的 baseReject。备份见 `backups/st-image-router-tests/rule-defaults-20261223-230035/settings.json`。
+- 规则测试器展示解析后的全字段、阶段、证据、Router 耗时/失败码与降级结果；全局设置新增路由模式、最终兜底、Router LLM 独立配置及角色/会话基底选择。
+- 文档：新增 `docs/routing-pipeline-v3-plan.md`（方案、任务、验收与实施结果）；更新 README 配置说明与默认值。
+- 审查补强：自动流程的 swipe/编辑取消与 `swipes[swipe_id]` 同步、决策延后写入；角色基底改用 `ctx.writeExtensionField()` 真持久化；新旧规则字段归并规则、任意字段名解析兼容、无效正则诊断与导入拒绝、Router 去 `reasoning_effort`、缓存键补全。
+
 ## 2.1.0 — 2026-12-23
 
 - 链接规则升级为**可选规则集**：一个设置里可保存多组规则集，顶部下拉切换；每个规则集内含原有的一组链接规则（关键词 / 正则 / 目标档案 / 提示词规则）。

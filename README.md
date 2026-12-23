@@ -1,17 +1,21 @@
 # st-image-router（智绘姬 imgthink 提示词适配器）
 
-SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面规划，按人类可编辑的关键词 / 正则链接规则选择目标 ComfyUI 工作流档案，调用 LLM 把规划改写成目标模型提示词，再交给 **st-chatu8（智绘姬）** 本体生图并插图。
+SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面规划，解析全部字段并按「硬覆盖 → 角色/会话基底 → 增强规则 / 能力卡 LLM 路由」三阶段选择目标规则与 ComfyUI 工作流档案，再调用 LLM 把规划改写成目标模型提示词，交给 **st-chatu8（智绘姬）** 本体生图并插图。
 
 - 不修改 st-chatu8 本体文件即可运行（`patch-chatu8-host.mjs` 是可选补丁，仅修正参数面板的模型名显示）。
 - 样式使用 st-chatu8 的主题变量，随智绘姬主题切换；支持手机宽度。
 
 ## 功能
 
-- **规则集与链接规则**：可保存多组可选规则集（下拉切换、新建、重命名、删除、JSON 导入 / 导出）；每个规则集内是一组链接规则：只从 `画风判断` / `画风锁`（可配置匹配字段）提取文本，按优先级匹配关键词或正则，选中「目标 ComfyUI 档案 + 生图提示词规则」。旧版扁平规则自动迁移为「默认规则集」。
-- **LLM 改写**：复用 st-chatu8 的 LLM API 配置（默认名为 `默认`），非流式 chat completions；支持并发、缓存、重试与超时配置。
+- **全字段解析与结构化条件**：`<imgthink>` 解析为全字段对象，规则可分别指定 `fields`，支持 `allOf`（全部成立，子句内 OR）、`anyOf`、`exclude`、`fieldsNonEmpty`；字面词条与 `/pattern/flags` 正则均可；旧版关键词/正则规则自动等价翻译。
+- **规则集与 v3 配置**：多规则集及 JSON 导入导出保留能力卡、结构化 `match`、硬覆盖 `override`、基底短板 `baseReject`；旧配置加载后默认 `routingMode: "rule"`，无命中时 v3 按最终兜底规则或第一条可用规则处理（`fallback.lastResort`），不再把该图按钮留在未命中状态。
+- **三阶段 / 全流程路由**：阶段 1 硬覆盖（如画面文字非空 → Qwen）在四种模式下均生效；`hybrid` 下阶段 2 角色/会话基底直接放行，不调用 Router LLM；阶段 3 调用独立快速 Router LLM，以能力卡片做白名单 JSON 选择，失败/超时/非法输出自动降级到增强规则引擎 → `fallbackRuleId`。另有 **`llm_full` 全流程 LLM**：不用基底和 Router，让 Rewriter 模型一次读完整画面、能力卡与各规则 `promptRule`，直接返回 `{ruleId, reason, prompt}`；规则 id、JSON 或提示词格式校验失败时降级规则引擎 + 普通 Rewriter。硬覆盖命中时仍直接锁规则并用普通 Rewriter。
+- **提示词改写（Rewriter）**：与 Router 分开配置；复用 st-chatu8 的 LLM API 配置，非流式 chat completions，支持并发、缓存、重试与超时配置。Router 输出只决定 ruleId，不会改写或拼接 `promptRule`。
 - **多图支持**：一条回复多个 `<imgthink>` 块时逐块改写；同消息重复占位符会自动编号为 `__SIR_IMGTHINK_PENDING_1__ … _N__`，避免 st-chatu8 按 `data-link` 去重后只创建一个按钮；思维链中引用的占位符字样不会被误替换。
 - **原生生图**：更新 st-chatu8 原生图片按钮的 `dataset.link` 后点击它；fetch 拦截器按目标档案渲染工作流；最终仍由 st-chatu8 本体接收 ComfyUI 响应、插图并缓存。
-- **设置界面**：智绘姬设置 →「imgthink 适配」：全局设置、可折叠的链接规则、规则测试器（只调 LLM，不生图）、最近处理日志。
+- **设置界面**：智绘姬设置 →「imgthink 适配」：路由模式、最终兜底、Router/改写 LLM 配置、角色卡/会话基底、结构化规则编辑、规则测试器（显示解析字段、阶段、证据与 Router 降级原因；只试生成提示词，不生图）、最近处理日志。
+- **宿主状态开关**：顶部宿主状态条中的按钮可反复切换——宿主自动 LLM 生图 / 自动点击任一开启时点击全部关闭，全部关闭时点击全部开启，按钮文字随状态变化。
+- **单图决策与重画**：每张已处理图片旁显示决策徽标（规则、阶段、原因；内容改动后标记已过期），可选择其他规则只重写该块提示词并重画，或用「设为角色基底」固定为该角色的默认基底；不重刷主聊天回复。
 - **宿主参数面板补丁（可选）**：修正「查看生成参数」里 `模型` 字段可能显示成顶层模型名的问题。
 
 ## 环境要求
@@ -42,20 +46,26 @@ SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面
 
 ## 配置
 
-1. 在 **智绘姬设置 → LLM** 中确认至少有一个可用 LLM API 配置（插件默认使用名为 `默认` 的配置，可在适配器页切换）。
+1. 在 **智绘姬设置 → LLM** 中确认至少有一个可用的 LLM API 配置：原有 Rewriter 默认使用 `默认`；建议为 Router 新增一个快速、非推理的 profile（默认 `routerLlm.profile: "默认"`，需要在界面里切换，或直接补充使用 `默认`）。
 2. 打开 **智绘姬设置 →「imgthink 适配」**：
    - 确认「启用适配器」已开启；
-   - 全局设置中确认匹配字段（默认 `画风判断`、`画风锁`）、LLM 配置、并发/重试/超时/缓存；
+   - 全局设置中先选「怎么挑模型」的四张卡片之一（「只按规则选模型」=`rule`、「基底优先，异常再智能选」=`hybrid`、「每张图都让 AI 选模型」=`llm`、「全流程 LLM：一步选模 + 写词」=`llm_full`），再确认最终兜底规则、Router LLM（profile / maxTokens / timeout / temperature）与 Rewriter LLM（profile / maxTokens / 超时 / 并发 / 重试 / 缓存）；旧规则默认匹配字段收在「高级」折叠区，通常不用改；`llm_full` 直接沿用 Rewriter LLM 的 profile、tokens、超时和 temperature，Router 卡片在该模式与 `rule` 模式下不参与；
+   - 非 `rule` 模式保存时会确保有可用兜底规则；若当前活动规则集没有可用规则，会明确提示；
+   - 「角色 / 会话基底」：为当前角色卡设置默认基底；当前会话可覆盖为「继承角色卡 / 不使用基底 / 本会话固定某规则」。会话设置优先于角色卡；引用的规则已停用或删除时显示失效警告并进入阶段 3；
    - 在「链接规则」的规则集工具栏中切换/新建/重命名/删除规则集，或「导入」JSON 规则集、「导出」当前规则集；旧版扁平规则会自动迁移为「默认规则集」；
    - 在当前规则集中新增或编辑规则：
-     - 关键词 / 正则：只匹配上方匹配字段提取出的文本；
+     - 普通匹配条件 `match`：字段范围（每行一个；留空继承全局字段；`*` 表示整段）、`allOf`（每行一个 AND 子句，子句内 OR 词条用 ` || ` 分隔）、`anyOf`、`exclude`、`fieldsNonEmpty`；字面词条或 `/pattern/flags` 正则；空条件永不命中；
+     - 能力卡片 `capabilityCard`：2–3 句写给 Router LLM 的适用/不适用边界；
+     - 硬覆盖 `override`：条件命中则优先锁定本规则（先于基底与 LLM）；条件为空不启用；
+     - 基底短板 `baseReject`：仅在本规则作为 `hybrid` 基底时检查，命中则基底失效并进入阶段 3（本规则被排除出本轮候选，但仍可作为显式最终兜底并记录 forced）；
      - 目标 ComfyUI 档案：必须是本机 st-chatu8 中实际存在的档案名；
-     - 生图提示词规则：作为 LLM 的 system prompt，按目标模型的提示词格式编辑；
-   - 点击「关闭宿主自动 LLM 生图与自动点击」（适配器需要自己控制改写与点击顺序）；
-   - 可用「规则测试器」粘贴一段 imgthink，先看规则命中与 LLM 改写结果（不会生图）。
+     - 生图提示词规则 `promptRule`：只作为 Rewriter 的 system prompt，按目标模型的提示词格式编辑；
+   - 顶部「关闭 / 开启宿主自动 LLM 生图与自动点击」是可反复切换的按钮：适配器自动处理时建议保持关闭；需要恢复宿主原行为时可再点一次开启；
+   - 可用「规则测试器」粘贴一段 imgthink：会按当前路由模式/基底设置执行真实判定（需要时调用 Router 或全流程 LLM），显示全字段、命中阶段、证据、降级原因和试生成结果（不会生图）。
 3. 参考规则集：[`examples/rules.example.json`](examples/rules.example.json)，可在界面「导入」直接导入。其中 `targetProfile` 名称只是示例，导入后需改成你自己的档案名。
 4. 在主聊天预设里加入/启用输出 imgthink + 占位符的模块（参考 [`examples/imgthink-prompt-module.txt`](examples/imgthink-prompt-module.txt)），不要启用旧版直接输出生图提示词的模块。
-5. 正常聊天发送消息，插件会自动完成：匹配规则 → LLM 改写 → 写回消息并保存 → 点击原生按钮 → 按目标档案生图并插图。
+5. 正常聊天发送消息，插件会自动完成：硬覆盖检查 →（hybrid）基底直通 → 动态分发（规则 / Router / 全流程 LLM）→ 生成最终提示词（普通模式由 Rewriter 改写，全流程模式已在同一次调用产出）→ 写回消息并保存 → 写入单图决策 → 点击原生按钮 → 按目标档案生图并插图。
+6. 已处理图片下方（`.mes_text` 之外）会出现决策面板：显示规则/阶段/原因，可下拉选择「改用其他规则重画」（只重写当前块并强制调用 Rewriter，不调用 Router），或在有效决策上点击「设为角色基底」。
 
 ## 宿主参数面板补丁（可选）
 
@@ -86,16 +96,23 @@ node patch-chatu8-host.mjs --restore   # 从备份还原
 
 | 设置 | 默认值 | 说明 |
 |---|---|---|
+| `version` | `3` | 设置结构版本；v2 加载时自动迁移到内存中的 v3 结构 |
 | `enabled` | `false`（通过界面开启后为 `true`） | 适配器总开关 |
-| `matchFields` | `['画风判断', '画风锁']` | 只匹配这些字段；留空匹配整段 imgthink |
+| `routingMode` | `rule` | `rule` 纯增强规则；`hybrid` 硬覆盖→基底→Router/规则兜底；`llm` 每图 Router LLM；`llm_full` 全流程一步选模+写词（使用 Rewriter LLM 配置，阶段 1 硬覆盖始终生效） |
+| `fallbackRuleId` | `''` | 最终兜底规则；已设置即生效并忽略 enabled；未设置时仍取第一条可用规则（lastResort） |
+| `routerLlm.profile` | `默认` | Router LLM 的智绘姬 profile；建议改成快速非推理 profile |
+| `routerLlm.maxTokens` | `96` | Router 输出上限（32–512） |
+| `routerLlm.timeoutMs` | `4000` | Router 超时（1000–15000 ms），失败立即降级 |
+| `routerLlm.temperature` | `0` | Router 采样温度（0–1） |
+| `matchFields` | `['画风判断', '画风锁']` | 旧规则与未填写字段范围的 `match`/条件继承的默认字段；留空匹配整段 imgthink |
 | `llm.profile` | `默认` | 复用 st-chatu8 的 LLM 配置名 |
-| `llm.maxTokens` | `4096` | LLM 最大输出 tokens |
-| `llm.timeoutMs` | `120000` | 单次 LLM 超时（ms） |
+| `llm.maxTokens` | `4096` | Rewriter 最大输出 tokens |
+| `llm.timeoutMs` | `120000` | Rewriter 单次 LLM 超时（ms） |
 | `llm.temperature` | `0.4` | 采样温度 |
 | `concurrency` | `2` | 每条消息 LLM 并发数（1–5） |
-| `retries` | `1` | LLM 失败重试次数（0–3） |
+| `retries` | `1` | Rewriter 失败重试次数（0–3；Router 失败不重试，直接降级） |
 | `cache` | `true` | 页面内存提示词缓存（最多 300 条） |
-| `unmatched` | `skip` | 未命中规则时跳过并禁用该块按钮 |
+| `unmatched` / `defaultRuleId` | 旧字段别名 | 仅为兼容旧调用保留；运行时读取/同步 `fallbackRuleId`，界面只编辑 `fallbackRuleId` |
 
 ## 目录结构
 
@@ -104,16 +121,18 @@ st-image-router/
 ├── manifest.json             # SillyTavern 扩展清单（仓库根目录必需）
 ├── index.js                  # 入口：安装 fetch 拦截器、启动引擎与 UI
 ├── adapter.js                # 纯逻辑：规则匹配、imgthink 解析、占位符编号/替换、输出清洗
-├── engine.js                 # 运行时：消息事件处理、LLM 调用、按钮更新与点击
+├── router.js                 # 纯逻辑：v3 三阶段路由、条件求值、Router 输出校验/降级
+├── engine.js                 # 运行时：统一路由入口、Router/改写 LLM、决策、手动重画、按钮与面板
 ├── interceptor.js            # AbortController 来源探针 + fetch 改写 + 路由登记
 ├── workflow.js               # ComfyUI 目标档案模板解析、渲染、模型解析
-├── ui.js / style.css         # 「imgthink 适配」设置页（主题同步、规则折叠）
+├── ui.js / style.css         # 「imgthink 适配」设置页（路由、基底、结构化条件、测试器）
 ├── patch-chatu8-host.mjs     # 可选的 st-chatu8 参数记录修正补丁
 ├── package.json              # 无依赖；仅脚本与测试入口
 ├── examples/
 │   ├── rules.example.json    # 三条示例链接规则（档案名需按本机修改）
 │   └── imgthink-prompt-module.txt
-├── tests/                    # Node 内置测试框架单测（44 项）
+├── docs/routing-pipeline-v3-plan.md  # v3 方案与实施结果
+├── tests/                    # Node 内置测试框架单测（93 项）
 ├── CHANGELOG.md
 ├── LICENSE
 └── .github/workflows/tests.yml
@@ -122,7 +141,7 @@ st-image-router/
 ## 测试
 
 ```bash
-node --test tests/adapter.test.mjs tests/interceptor-adapter.test.mjs tests/workflow.test.mjs tests/host-patch.test.mjs
+node --test tests/adapter.test.mjs tests/router.test.mjs tests/engine-routing.test.mjs tests/ui-render.test.mjs tests/interceptor-adapter.test.mjs tests/workflow.test.mjs tests/host-patch.test.mjs
 ```
 
 或：
@@ -131,14 +150,18 @@ node --test tests/adapter.test.mjs tests/interceptor-adapter.test.mjs tests/work
 npm test
 ```
 
-当前 44 项测试覆盖：规则集迁移/选择、规则集序列化与导入导出校验、规则/字段匹配、占位符编号幂等与思维链排除、带编号占位符解析与替换、拦截器改写与占位符阻断、工作流模板渲染、宿主补丁的幂等/备份/还原/锚点异常检测、`resolveTargetModel` 与实际渲染模型一致性。
+当前 93 项测试覆盖：旧 51 项回归（规则集迁移/选择、占位符、拦截器、工作流模板、宿主补丁等）+ 全字段解析（含旧配置的斜杠/括号/长字段名）、结构化条件与无效正则诊断、v2→v3 迁移、规则集新字段导入导出、三阶段优先级、LLM 白名单校验与故障降级、全流程 LLM 一步模式的 JSON/规则 id/提示词格式校验与降级/缓存、决策持久化/过期、角色会话绑定（真实 `writeExtensionField` 桩）、真实引擎自动流程（含 swipe 同步/竞态取消）与手动指定规则单块重画、外部 AbortSignal 取消、设置页渲染/四种模式卡片/宿主开关/字段处理器持久化、API Key 不泄露。
 
 ## 已知限制
 
 - 只处理带 `<imgthink>` + 占位符的生图块；旧的 `image###提示词###` 直出图不会自动路由。
 - 不自动展开 `${...}$` 角色/服装槽位；请让主预设直接写出完整外貌与服装描述。
 - 提示词缓存为页面内存，刷新后清空；缓存键包含规则 `promptRule`，修改规则后不会命中旧缓存。
-- 未命中规则或 LLM 失败时跳过该块（不会偷偷回退到其它模型或默认提示词）。
+- v3 在至少有一条可用规则时不会漏单：LLM 失败或规则未命中会按 `fallbackRuleId` → 第一条可用规则（`fallback.lastResort`）兜底；显式兜底忽略 `enabled`。只有完全没有任何可用规则时才禁用该块并明确报错。旧的 `unmatched: "skip"` 不再直接阻止 last-resort。
+- 阶段 2 基底直通只省掉 Router LLM，不省掉 Rewriter；提示词已存在且通过目标规则校验、或命中 Rewriter 缓存时才会跳过改写。
+- Router 是独立的一次 LLM 调用，需要可用的 profile；若 Router 失败会降级规则/兜底并记录错误码，不会中断出图，也不会污染 `promptRule`。
+- 单图手动切模会强制调用 Rewriter 生成目标规则格式的提示词，不能复用旧规则的提示词。
+- `llm_full` 全流程模式只对动态分发生效：阶段 1 硬覆盖命中时仍直接锁规则并用普通 Rewriter；该模式会把所有候选的能力卡和各组 `promptRule` 一起发给 Rewriter 模型，因此输出提示词容量、耗时与费用都高于独立 Router（后者仅 96 tokens）；任一步校验失败都会回退到规则引擎 + 普通 Rewriter。
 - 多图时需等待同一消息所有块的 LLM 改写完成才开始点击生图。
 - 宿主补丁依赖 st-chatu8 内部函数结构，st-chatu8 大版本更新后请先运行 `--status` / `--apply` 检查。
 

@@ -26,6 +26,17 @@ export const ROUTE_EVENT = 'st-image-router:updated';
 export const MAX_LOGS = 160;
 export const MAX_PROCESSED_LOGS = 80;
 export const RULE_SET_EXPORT_FORMAT = 'st-image-router-ruleset';
+export const SETTINGS_VERSION = 3;
+export const DECISION_STORAGE_KEY = 'stImageRouter';
+export const EMPTY_FIELD_SENTINELS = Object.freeze([
+    '无', '无文字', '没有', '暂无', '不适用', 'none', 'n/a', 'na', 'null', 'nil', '-', '—',
+]);
+
+// Labels may legitimately contain slashes, brackets, punctuation, or be
+// longer than 30 characters in old user configs. Take the text before the
+// first colon instead of whitelisting characters (keep bullets/bold support).
+const FIELD_LABEL_LINE = /^\s*(?:[-*•]\s+)?(?:\*\*)?([^:：\r\n]{1,80}?)(?:\*\*)?\s*[:：]\s*(.*)$/;
+const REGEX_TERM_LITERAL = /^\/([\s\S]+)\/([dgimsuvy]*)$/;
 
 export const DEFAULT_LLM_TEMPLATE = `你是生图提示词转写器。用户会给你一个 <imgthink> 画面规划块。请根据系统规则把它改写成适合目标模型的最终提示词。
 
@@ -99,6 +110,112 @@ export function compileRegexSource(source) {
     }
 }
 
+function normalizeFieldKey(key) {
+    return String(key ?? '').trim();
+}
+
+function sameFieldName(a, b) {
+    return normalizeFieldKey(a).toLowerCase() === normalizeFieldKey(b).toLowerCase();
+}
+
+/** Normalize a structured routing condition while preserving legacy-friendly shapes. */
+export function normalizeCondition(raw) {
+    const input = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const allOfSource = Array.isArray(input.allOf) ? input.allOf : parseLineList(input.allOf || []);
+    const allOf = [];
+    for (const clause of allOfSource) {
+        if (Array.isArray(clause)) {
+            const group = parseLineList(clause);
+            if (group.length) allOf.push(group);
+        } else {
+            const term = String(clause ?? '').trim();
+            if (term) allOf.push(term);
+        }
+    }
+    return {
+        fields: parseLineList(input.fields || []),
+        allOf,
+        anyOf: parseLineList(input.anyOf || []),
+        exclude: parseLineList(input.exclude || []),
+        fieldsNonEmpty: parseLineList(input.fieldsNonEmpty || []),
+    };
+}
+
+export function cloneCondition(condition) {
+    return normalizeCondition(condition);
+}
+
+/** Whether a condition actually has any predicate (empty conditions never match). */
+export function conditionHasCriteria(condition) {
+    const c = normalizeCondition(condition);
+    return Boolean(c.allOf.length || c.anyOf.length || c.exclude.length || c.fieldsNonEmpty.length);
+}
+
+/** Keep bare legacy regex sources as case-sensitive regex terms in the new grammar. */
+function legacyRegexTerm(source) {
+    const text = String(source ?? '').trim();
+    if (!text) return '';
+    return REGEX_TERM_LITERAL.test(text) ? text : `/${text}/`;
+}
+
+function normalizeRuleGuard(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const whenInput = raw.when && typeof raw.when === 'object' && !Array.isArray(raw.when) ? raw.when : raw;
+    const when = normalizeCondition(whenInput);
+    const reason = String(raw.reason ?? '').trim();
+    if (!conditionHasCriteria(when)) {
+        // Keep a UI-authored guard (empty when + reason) so clearing the
+        // condition while editing does not wipe the reason field. Evaluation
+        // and serialization still treat an empty condition as inactive.
+        if (raw.when && typeof raw.when === 'object' && !Array.isArray(raw.when) && reason) return { when, reason };
+        return null;
+    }
+    return {
+        when,
+        reason,
+    };
+}
+
+function serializeRuleGuard(guard) {
+    if (!guard || typeof guard !== 'object') return null;
+    const when = normalizeCondition(guard.when || guard);
+    const reason = String(guard.reason ?? '').trim();
+    if (!conditionHasCriteria(when) && !reason) return null;
+    return { when, reason };
+}
+
+/** Collect /pattern/flags terms that fail to compile inside a condition. */
+export function conditionRegexErrors(condition) {
+    const c = normalizeCondition(condition || {});
+    const terms = [...c.anyOf, ...c.exclude, ...c.allOf.flatMap((clause) => (Array.isArray(clause) ? clause : [clause]))];
+    const errors = [];
+    for (const term of terms) {
+        const raw = String(term ?? '').trim();
+        if (!REGEX_TERM_LITERAL.test(raw)) continue;
+        const compiled = compileRegexSource(raw);
+        if (!compiled.ok) {
+            if (!errors.some((entry) => entry.term === raw && entry.error === compiled.error)) {
+                errors.push({ term: raw, error: compiled.error || '无效正则' });
+            }
+        }
+    }
+    return errors;
+}
+
+/** Validate regex terms in a rule's match / override / baseReject conditions. */
+export function ruleRegexErrors(rule) {
+    const errors = [];
+    const scopes = [
+        ['match', rule?.match],
+        ['override', rule?.override?.when],
+        ['baseReject', rule?.baseReject?.when],
+    ];
+    for (const [scope, condition] of scopes) {
+        for (const error of conditionRegexErrors(condition)) errors.push({ scope, ...error });
+    }
+    return errors;
+}
+
 function clampInt(value, min, max, fallback) {
     const n = Number.parseInt(value, 10);
     if (!Number.isFinite(n)) return fallback;
@@ -113,13 +230,46 @@ function clampNumber(value, min, max, fallback) {
 
 export function normalizeRule(raw, index = 0) {
     const input = raw && typeof raw === 'object' ? raw : {};
+    const keywords = parseLineList(input.keywords || []);
+    const regex = parseLineList(input.regex || []);
+    let match;
+    const providedMatch = input.match && typeof input.match === 'object' && !Array.isArray(input.match)
+        ? normalizeCondition(input.match)
+        : null;
+    if (providedMatch && conditionHasCriteria(providedMatch)) {
+        match = providedMatch;
+        // New match is authoritative; merge legacy keywords/regex terms into
+        // its anyOf instead of letting the legacy fields overwrite structured
+        // fields/allOf/exclude.
+        const legacyTerms = [...keywords, ...regex.map(legacyRegexTerm).filter(Boolean)];
+        if (legacyTerms.length) {
+            const existing = new Set(match.anyOf);
+            for (const term of legacyTerms) {
+                if (!existing.has(term)) {
+                    existing.add(term);
+                    match.anyOf.push(term);
+                }
+            }
+        }
+    } else if (providedMatch && !keywords.length && !regex.length) {
+        match = providedMatch;
+    } else {
+        // Legacy rules are OR across keywords and regexes, scoped by the global
+        // matchFields; express that as a structured anyOf clause.
+        const terms = [...keywords, ...regex.map(legacyRegexTerm).filter(Boolean)];
+        match = normalizeCondition({ fields: [], anyOf: terms });
+    }
     return {
         id: String(input.id || makeId(`rule-${index + 1}`)),
         name: String(input.name || '').trim(),
         enabled: input.enabled !== false,
         priority: Number.isFinite(Number(input.priority)) ? Number(input.priority) : 100,
-        keywords: parseLineList(input.keywords || []),
-        regex: parseLineList(input.regex || []),
+        keywords,
+        regex,
+        capabilityCard: String(input.capabilityCard || '').trim(),
+        match,
+        override: normalizeRuleGuard(input.override),
+        baseReject: normalizeRuleGuard(input.baseReject),
         targetProfile: String(input.targetProfile || '').trim(),
         promptRule: String(input.promptRule || ''),
     };
@@ -140,7 +290,7 @@ export function serializeRuleSet(ruleSet) {
     const set = normalizeRuleSet(ruleSet || {});
     return {
         format: RULE_SET_EXPORT_FORMAT,
-        version: 1,
+        version: 2,
         name: set.name,
         rules: set.rules.map((rule) => ({
             name: rule.name,
@@ -148,6 +298,10 @@ export function serializeRuleSet(ruleSet) {
             priority: rule.priority,
             keywords: [...rule.keywords],
             regex: [...rule.regex],
+            capabilityCard: rule.capabilityCard,
+            match: cloneCondition(rule.match),
+            override: serializeRuleGuard(rule.override),
+            baseReject: serializeRuleGuard(rule.baseReject),
             targetProfile: rule.targetProfile,
             promptRule: rule.promptRule,
         })),
@@ -187,18 +341,36 @@ export function parseImportedRuleSet(raw) {
     }
     const name = String(setSource.name || data.name || '导入规则集').trim() || '导入规则集';
     const rules = rulesSource.map((rule, index) => normalizeRule({ ...rule, id: makeId('rule') }, index));
+    for (let i = 0; i < rules.length; i += 1) {
+        const errors = ruleRegexErrors(rules[i]);
+        if (errors.length) {
+            const first = errors[0];
+            return {
+                ok: false,
+                error: `第 ${i + 1} 条规则「${rules[i].name || rules[i].id}」包含无效正则（${first.scope}）：${first.term}（${first.error}）`,
+            };
+        }
+    }
     return { ok: true, ruleSet: normalizeRuleSet({ id: makeId('set'), name, rules }, 0) };
 }
 
 export function createDefaultAdapterSettings() {
     const defaultRuleSet = { id: 'set-default', name: '默认规则集', rules: [] };
     return {
-        version: 2,
+        version: SETTINGS_VERSION,
         enabled: false,
         matchFields: ['画风判断', '画风锁'],
         ruleSets: [defaultRuleSet],
         activeRuleSetId: defaultRuleSet.id,
         rules: defaultRuleSet.rules,
+        routingMode: 'rule',
+        fallbackRuleId: '',
+        routerLlm: {
+            profile: '默认',
+            maxTokens: 96,
+            temperature: 0,
+            timeoutMs: 4000,
+        },
         llm: {
             profile: '默认',
             maxTokens: 4096,
@@ -219,6 +391,15 @@ export function normalizeAdapterSettings(raw) {
     const defaults = createDefaultAdapterSettings();
     const input = raw && typeof raw === 'object' ? raw : {};
     const llmInput = input.llm && typeof input.llm === 'object' ? input.llm : {};
+    const routerLlmInput = input.routerLlm && typeof input.routerLlm === 'object' ? input.routerLlm : {};
+    const isV3 = Number(input.version) === SETTINGS_VERSION;
+    // v3 makes fallbackRuleId the source of truth. v2 keeps its original
+    // semantics: unmatched='fallback' uses defaultRuleId, unmatched='skip'
+    // leaves the block unmatched (so it must not suddenly start falling back).
+    const fallbackRuleId = isV3
+        ? String(input.fallbackRuleId ?? '').trim()
+        : (input.unmatched === 'fallback' ? String(input.defaultRuleId || '').trim() : '');
+    const routingMode = ['rule', 'llm', 'hybrid', 'llm_full'].includes(input.routingMode) ? input.routingMode : 'rule';
     const rawMatchFields = Object.prototype.hasOwnProperty.call(input, 'matchFields')
         ? parseLineList(input.matchFields || [])
         : defaults.matchFields;
@@ -240,13 +421,21 @@ export function normalizeAdapterSettings(raw) {
         activeRuleSetId = activeSet.id;
     }
     return {
-        version: 2,
+        version: SETTINGS_VERSION,
         enabled: input.enabled === true || input.enabled === 'true',
         matchFields: rawMatchFields,
         ruleSets,
         activeRuleSetId,
         // `rules` is a live alias of the active rule set (engine/UI use it).
         rules: activeSet.rules,
+        routingMode,
+        fallbackRuleId,
+        routerLlm: {
+            profile: String(routerLlmInput.profile || defaults.routerLlm.profile).trim() || defaults.routerLlm.profile,
+            maxTokens: clampInt(routerLlmInput.maxTokens, 32, 512, defaults.routerLlm.maxTokens),
+            temperature: clampNumber(routerLlmInput.temperature, 0, 1, defaults.routerLlm.temperature),
+            timeoutMs: clampInt(routerLlmInput.timeoutMs, 1000, 15000, defaults.routerLlm.timeoutMs),
+        },
         llm: {
             profile: String(llmInput.profile || defaults.llm.profile).trim() || '默认',
             maxTokens: clampInt(llmInput.maxTokens, 128, 32768, defaults.llm.maxTokens),
@@ -256,8 +445,9 @@ export function normalizeAdapterSettings(raw) {
         concurrency: clampInt(input.concurrency, 1, 5, defaults.concurrency),
         cache: input.cache !== false && input.cache !== 'false',
         retries: clampInt(input.retries, 0, 3, defaults.retries),
-        unmatched: input.unmatched === 'fallback' ? 'fallback' : 'skip',
-        defaultRuleId: String(input.defaultRuleId || '').trim(),
+        // Back-compat aliases consumed by the legacy resolver and existing UI.
+        unmatched: fallbackRuleId ? 'fallback' : 'skip',
+        defaultRuleId: fallbackRuleId,
         logs: Array.isArray(input.logs) ? input.logs.slice(-MAX_LOGS) : [],
         cachedModels: Array.isArray(input.cachedModels) ? input.cachedModels : [],
     };
@@ -276,7 +466,71 @@ export function sortRulesByPriority(rules) {
 }
 
 /**
- * Extract only the configured style fields from an imgthink block.
+ * Parse a full <imgthink> block into labelled fields.
+ * This is a read-only view: the original imgthink text is never rewritten.
+ */
+export function parseImgthinkFields(raw) {
+    const text = String(raw ?? '');
+    const entries = [];
+    const unparsed = [];
+    const lines = text.split(/\r?\n/);
+    let current = null;
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+        const line = lines[lineIndex];
+        if (!line.trim()) continue;
+        const match = line.match(FIELD_LABEL_LINE);
+        if (match) {
+            const key = normalizeFieldKey(match[1]);
+            const value = String(match[2] ?? '').trim();
+            if (key) {
+                current = { key, value, line: lineIndex + 1 };
+                entries.push(current);
+                continue;
+            }
+        }
+        if (current) {
+            const addition = line.trim();
+            if (addition) current.value = current.value ? `${current.value}\n${addition}` : addition;
+        } else {
+            unparsed.push(line);
+        }
+    }
+    const fields = {};
+    for (const entry of entries) {
+        const existingKey = Object.keys(fields).find((key) => sameFieldName(key, entry.key));
+        if (!existingKey) fields[entry.key] = entry.value;
+        else fields[existingKey] = fields[existingKey] ? `${fields[existingKey]}\n${entry.value}` : entry.value;
+    }
+    return { raw: text, fields, entries, unparsed };
+}
+
+/** Look up a parsed field (case-insensitive for ASCII labels). */
+export function getParsedFieldValue(parsed, field) {
+    const name = normalizeFieldKey(field);
+    if (!name) return '';
+    if (name === '*' || name === '<whole imgthink>') return String(parsed?.raw ?? '');
+    const fields = parsed?.fields || {};
+    if (Object.prototype.hasOwnProperty.call(fields, name)) return String(fields[name] ?? '');
+    const key = Object.keys(fields).find((entry) => sameFieldName(entry, name));
+    return key ? String(fields[key] ?? '') : '';
+}
+
+/**
+ * Non-empty predicate for hard overrides such as "画面文字".
+ * Only exact empty sentinels count as empty; "无服装" is meaningful content.
+ */
+export function isNonEmptyFieldValue(value) {
+    const cleaned = String(value ?? '')
+        .trim()
+        .replace(/^[\s"'“”‘’「」『』《》【】[\]()（）.,，。;；:：!！?？、~`]+/, '')
+        .replace(/[\s"'“”‘’「」『』《》【】[\]()（）.,，。;；:：!！?？、~`]+$/, '')
+        .trim();
+    if (!cleaned) return false;
+    return !EMPTY_FIELD_SENTINELS.includes(cleaned.toLowerCase());
+}
+
+/**
+ * Extract only the configured fields from an imgthink block (legacy wrapper).
  * matchFields empty => match against the whole imgthink block.
  */
 export function extractStyleText(imgthink, matchFields) {
@@ -287,23 +541,17 @@ export function extractStyleText(imgthink, matchFields) {
     if (fields.length === 0) {
         return { text, fieldsFound: ['<whole imgthink>'], isWhole: true };
     }
-    const lines = text.split(/\r?\n/);
+    const parsed = parseImgthinkFields(text);
     const values = [];
     const found = [];
     for (const field of fields) {
-        const re = new RegExp(
-            `^\\s*(?:[-*•]\\s*)?(?:\\*\\*)?${escapeRegExp(field)}(?:\\*\\*)?\\s*[:：]\\s*(.*)$`,
-            'i',
-        );
-        for (const line of lines) {
-            const match = line.match(re);
-            if (match) {
-                const value = String(match[1] ?? '').trim();
-                if (value) {
-                    values.push(value);
-                    found.push(field);
-                }
-            }
+        const parts = parsed.entries
+            .filter((entry) => sameFieldName(entry.key, field))
+            .map((entry) => String(entry.value ?? '').trim())
+            .filter(Boolean);
+        if (parts.length) {
+            values.push(parts.join('\n'));
+            found.push(field);
         }
     }
     return { text: values.join('\n'), fieldsFound: [...new Set(found)], isWhole: false };
@@ -652,6 +900,179 @@ export function makeCacheKey({ chatId, messageId, blockIndex, rule, imgthink }) 
         promptRule: rule?.promptRule || '',
         imgthink: String(imgthink ?? ''),
     }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-block routing decisions (stored in message.extra, never in mes) */
+/* ------------------------------------------------------------------ */
+
+export function makeDecisionKey(swipeId, blockIndex) {
+    const sw = Number.isFinite(Number(swipeId)) ? Math.max(0, Math.trunc(Number(swipeId))) : 0;
+    const bi = Number.isFinite(Number(blockIndex)) ? Math.max(0, Math.trunc(Number(blockIndex))) : 0;
+    return `${sw}:${bi}`;
+}
+
+export function buildDecisionRecord(decision, { imgthink = '', prompt = '', model = '' } = {}) {
+    const router = decision?.router && typeof decision.router === 'object' ? decision.router : {};
+    return {
+        stage: String(decision?.stage ?? ''),
+        ruleId: String(decision?.ruleId ?? ''),
+        ruleName: String(decision?.ruleName ?? ''),
+        ruleSetId: String(decision?.ruleSetId ?? ''),
+        targetProfile: String(decision?.targetProfile ?? ''),
+        matchedBy: String(decision?.matchedBy ?? ''),
+        token: String(decision?.token ?? ''),
+        reasonCode: String(decision?.reasonCode ?? ''),
+        reason: String(decision?.reason ?? ''),
+        evidence: Array.isArray(decision?.evidence) ? decision.evidence.slice(0, 12).map((item) => ({ ...item })) : [],
+        imgthinkHash: hashText(imgthink),
+        promptHash: hashText(prompt),
+        model: String(model ?? ''),
+        router: {
+            attempted: Boolean(router.attempted),
+            ok: router.ok === null || router.ok === undefined ? null : Boolean(router.ok),
+            latencyMs: Number(router.latencyMs) || 0,
+            errorCode: String(router.errorCode ?? ''),
+        },
+        decidedAt: Date.now(),
+    };
+}
+
+export function saveBlockDecision(message, { swipeId = 0, blockIndex = 0, imgthink = '', prompt = '', decision, model = '' } = {}) {
+    if (!message || typeof message !== 'object' || !decision) return null;
+    if (!message.extra || typeof message.extra !== 'object') message.extra = {};
+    if (!message.extra[DECISION_STORAGE_KEY] || typeof message.extra[DECISION_STORAGE_KEY] !== 'object') {
+        message.extra[DECISION_STORAGE_KEY] = { version: 1, blocks: {} };
+    }
+    const store = message.extra[DECISION_STORAGE_KEY];
+    if (!store.blocks || typeof store.blocks !== 'object') store.blocks = {};
+    const record = buildDecisionRecord(decision, { imgthink, prompt, model });
+    store.blocks[makeDecisionKey(swipeId, blockIndex)] = record;
+    return record;
+}
+
+export function getBlockDecision(message, { swipeId = 0, blockIndex = 0, imgthink = null, prompt = null } = {}) {
+    const store = message?.extra?.[DECISION_STORAGE_KEY];
+    const record = store?.blocks?.[makeDecisionKey(swipeId, blockIndex)] || null;
+    if (!record) return null;
+    const staleReasons = [];
+    if (imgthink !== null && record.imgthinkHash !== hashText(imgthink)) staleReasons.push('imgthink');
+    if (prompt !== null && record.promptHash !== hashText(prompt)) staleReasons.push('prompt');
+    return { record, stale: staleReasons.length > 0, staleReasons };
+}
+
+/* ------------------------------------------------------------------ */
+/* Character / chat base bindings                                     */
+/* ------------------------------------------------------------------ */
+
+export function readCharacterBinding(character) {
+    if (!character || typeof character !== 'object') return { baseRuleId: '' };
+    const record = character?.data?.extensions?.[SETTINGS_KEY]
+        ?? character?.extensions?.[SETTINGS_KEY]
+        ?? null;
+    return { baseRuleId: String(record?.baseRuleId || '').trim() };
+}
+
+export function writeCharacterBinding(character, baseRuleId) {
+    if (!character || typeof character !== 'object') return null;
+    let container = null;
+    if (character.data && typeof character.data === 'object') {
+        if (!character.data.extensions || typeof character.data.extensions !== 'object') character.data.extensions = {};
+        container = character.data.extensions;
+    } else {
+        if (!character.extensions || typeof character.extensions !== 'object') character.extensions = {};
+        container = character.extensions;
+    }
+    const current = container[SETTINGS_KEY] && typeof container[SETTINGS_KEY] === 'object' ? container[SETTINGS_KEY] : {};
+    container[SETTINGS_KEY] = { ...current, baseRuleId: String(baseRuleId || '').trim() };
+    return container[SETTINGS_KEY];
+}
+
+export function readChatBinding(ctx) {
+    const record = ctx?.chatMetadata?.[SETTINGS_KEY];
+    const baseMode = ['inherit', 'none', 'rule'].includes(record?.baseMode) ? record.baseMode : 'inherit';
+    return {
+        baseMode,
+        baseRuleId: String(record?.baseRuleId || '').trim(),
+    };
+}
+
+export function writeChatBinding(ctx, { baseMode = 'inherit', baseRuleId = '' } = {}) {
+    if (!ctx || typeof ctx !== 'object') return null;
+    if (!ctx.chatMetadata || typeof ctx.chatMetadata !== 'object') ctx.chatMetadata = {};
+    const mode = ['inherit', 'none', 'rule'].includes(baseMode) ? baseMode : 'inherit';
+    ctx.chatMetadata[SETTINGS_KEY] = {
+        baseMode: mode,
+        baseRuleId: mode === 'rule' ? String(baseRuleId || '').trim() : '',
+    };
+    return ctx.chatMetadata[SETTINGS_KEY];
+}
+
+function tryCall(ctx, names, args = []) {
+    if (!ctx || typeof ctx !== 'object') return false;
+    for (const name of names) {
+        try {
+            if (typeof ctx[name] === 'function') {
+                const result = ctx[name](...args);
+                if (result && typeof result.catch === 'function') result.catch(() => {});
+                return true;
+            }
+        } catch { /* try next saver */ }
+    }
+    return false;
+}
+
+export async function persistCharacterBinding(ctx, characterId) {
+    const rawId = characterId ?? ctx?.characterId;
+    const numericId = Number(rawId);
+    const character = Number.isInteger(numericId) ? ctx?.characters?.[numericId] : null;
+    // Real SillyTavern getContext() exposes writeExtensionField (not
+    // saveCharacterDebounced). It updates the card and persists it server-side.
+    if (character && typeof ctx?.writeExtensionField === 'function') {
+        try {
+            const existing = character?.data?.extensions?.[SETTINGS_KEY]
+                ?? character?.extensions?.[SETTINGS_KEY]
+                ?? {};
+            const value = {
+                ...(existing && typeof existing === 'object' ? existing : {}),
+                baseRuleId: String(readCharacterBinding(character).baseRuleId || '').trim(),
+            };
+            await ctx.writeExtensionField(numericId, SETTINGS_KEY, value);
+            return true;
+        } catch (error) {
+            console.warn('[st-image-router] 保存角色卡基底失败：', error);
+            return false;
+        }
+    }
+    if (tryCall(ctx, ['saveCharacterDebounced', 'saveCharacter'], [characterId])) return true;
+    return tryCall(ctx, ['saveSettingsDebounced', 'saveSettings']);
+}
+
+export function persistChatBinding(ctx) {
+    if (tryCall(ctx, ['saveMetadataDebounced', 'saveMetadata', 'saveChatMetadata'])) return true;
+    return false;
+}
+
+/** Resolve the effective base binding: chat override > character card > none. */
+export function resolveEffectiveBase(ctx) {
+    const chat = readChatBinding(ctx);
+    if (chat.baseMode === 'rule') {
+        return { baseRuleId: chat.baseRuleId, baseSource: 'chat', chatMode: chat.baseMode };
+    }
+    if (chat.baseMode === 'none') {
+        return { baseRuleId: '', baseSource: 'none', chatMode: chat.baseMode };
+    }
+    const rawCharacterId = ctx?.characterId;
+    const hasCharacterId = rawCharacterId !== null && rawCharacterId !== undefined && rawCharacterId !== ''
+        && Number.isInteger(Number(rawCharacterId));
+    const isGroupChat = ctx?.groupId !== null && ctx?.groupId !== undefined && ctx?.groupId !== '';
+    const character = !isGroupChat && hasCharacterId ? ctx?.characters?.[Number(rawCharacterId)] : null;
+    const card = readCharacterBinding(character);
+    return {
+        baseRuleId: card.baseRuleId,
+        baseSource: card.baseRuleId ? 'character' : '',
+        chatMode: chat.baseMode,
+    };
 }
 
 export function appendAdapterLog(settings, record) {

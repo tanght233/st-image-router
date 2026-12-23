@@ -19,7 +19,6 @@ import {
     PENDING_PLACEHOLDER,
     parseImageBlocks,
     extractStyleText,
-    resolveRuleForStyle,
     buildLlmMessages,
     cleanLlmOutput,
     validateGeneratedPrompt,
@@ -32,14 +31,39 @@ import {
     normalizeAdapterSettings,
     appendAdapterLog,
     hashText,
+    saveBlockDecision,
+    getBlockDecision,
+    resolveEffectiveBase,
+    readCharacterBinding,
+    writeCharacterBinding,
+    persistCharacterBinding,
 } from './adapter.js';
 import { registerPendingRoute, getPendingRoutes, canonicalizePromptForMatch } from './interceptor.js';
 import { resolveTargetModel } from './workflow.js';
+import {
+    prepareRoute,
+    resolvePreparedRoute,
+    buildRouterMessages,
+    parseRouterOutput,
+    buildRouterCacheKey,
+    buildFullLlmMessages,
+    parseFullLlmOutput,
+    buildFullLlmCacheKey,
+    describeDecision,
+    makeManualDecision,
+    findRuleById,
+    ruleIsUsable,
+    ROUTER_ERROR_CODES,
+} from './router.js';
 
 const promptCache = new Map();
 const inFlightMessages = new Set();
 const attemptedMessages = new Set();
 const scheduledTimers = new Map();
+const routerCache = new Map();
+const fullLlmCache = new Map();
+const autoProcessControllers = new Map();
+const ROUTER_CACHE_LIMIT = 200;
 let booted = false;
 let listenersBound = false;
 let clickGuardBound = false;
@@ -106,7 +130,7 @@ function readErrorBody(text) {
 }
 
 /** Call the configured OpenAI-compatible chat completion endpoint. */
-export async function callChatCompletions({ profile, messages, llmSettings, fetchImpl = globalThis.fetch }) {
+export async function callChatCompletions({ profile, messages, llmSettings, fetchImpl = globalThis.fetch, signal = null }) {
     const apiUrl = String(profile?.api_url || '').trim().replace(/\/+$/, '');
     if (!apiUrl) throw new Error('LLM API 地址为空');
     const url = /\/chat\/completions$/i.test(apiUrl) ? apiUrl : `${apiUrl}/chat/completions`;
@@ -128,6 +152,14 @@ export async function callChatCompletions({ profile, messages, llmSettings, fetc
     const controller = new AbortController();
     const timeoutMs = Number.isFinite(Number(llmSettings?.timeoutMs)) ? Number(llmSettings.timeoutMs) : 120000;
     const timer = setTimeout(() => controller.abort(new Error('LLM 请求超时')), timeoutMs);
+    let externalAbortHandler = null;
+    if (signal && typeof signal.addEventListener === 'function') {
+        if (signal.aborted) controller.abort(new Error('LLM 请求已取消'));
+        else {
+            externalAbortHandler = () => controller.abort(new Error('LLM 请求已取消'));
+            signal.addEventListener('abort', externalAbortHandler, { once: true });
+        }
+    }
     try {
         let response;
         try {
@@ -138,6 +170,7 @@ export async function callChatCompletions({ profile, messages, llmSettings, fetc
                 signal: controller.signal,
             });
         } catch (error) {
+            if (signal?.aborted) throw new Error('LLM 请求已取消');
             if (controller.signal.aborted) throw new Error(`LLM 请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
             throw new Error(`LLM 请求失败：${error?.message || error}`);
         }
@@ -149,6 +182,8 @@ export async function callChatCompletions({ profile, messages, llmSettings, fetc
         try {
             json = await response.json();
         } catch {
+            if (signal?.aborted) throw new Error('LLM 请求已取消');
+            if (controller.signal.aborted) throw new Error(`LLM 请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
             throw new Error('LLM API 返回的不是 JSON（请检查网关/模型是否兼容非流式请求）');
         }
         const extracted = extractOpenAiContent(json);
@@ -158,6 +193,9 @@ export async function callChatCompletions({ profile, messages, llmSettings, fetc
         return extracted;
     } finally {
         clearTimeout(timer);
+        if (externalAbortHandler && typeof signal?.removeEventListener === 'function') {
+            signal.removeEventListener('abort', externalAbortHandler);
+        }
     }
 }
 
@@ -171,6 +209,7 @@ export async function generatePromptForRule({
     cacheKey = '',
     useCache = true,
     onAttempt = null,
+    signal = null,
 }) {
     if (!rule || !String(rule.promptRule || '').trim()) throw new Error('规则缺少生图提示词规则文本');
     if (!profile) throw new Error('缺少 LLM API 配置');
@@ -184,9 +223,10 @@ export async function generatePromptForRule({
     let lastError = null;
     const attempts = Math.max(1, (cfg.retries || 0) + 1);
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        if (signal?.aborted) throw new Error('LLM 请求已取消');
         try {
             if (typeof onAttempt === 'function') onAttempt(attempt);
-            const result = await callChatCompletions({ profile, messages, llmSettings: cfg.llm, fetchImpl });
+            const result = await callChatCompletions({ profile, messages, llmSettings: cfg.llm, fetchImpl, signal });
             const cleaned = cleanLlmOutput(result.content);
             const valid = validateGeneratedPrompt(cleaned, rule);
             if (!valid.ok) {
@@ -214,6 +254,7 @@ export async function generatePromptForRule({
             return { prompt: valid.prompt, cached: false, attempts: attempt, finishReason: result.finishReason };
         } catch (error) {
             lastError = error;
+            if (signal?.aborted || /已取消/.test(String(error?.message || error))) throw error;
             if (attempt < attempts) await sleep(500 * attempt);
         }
     }
@@ -222,6 +263,7 @@ export async function generatePromptForRule({
 
 export function clearPromptCache() {
     promptCache.clear();
+    fullLlmCache.clear();
 }
 
 export function getPendingPromptCacheSize() {
@@ -345,19 +387,19 @@ function preparePendingPlaceholderTokens(ctx, messageId) {
     return { ...normalized, domUpdated };
 }
 
-async function waitForMessageAndButtons(messageId, expected, timeoutMs = 20000) {
+async function waitForMessageAndButtons(messageId, expected, timeoutMs = 20000, signal = null) {
     const started = Date.now();
     let messageEl = null;
     let buttons = [];
-    while (Date.now() - started < timeoutMs) {
+    while (Date.now() - started < timeoutMs && !signal?.aborted) {
         messageEl = getMessageElement(messageId);
         if (messageEl) {
             buttons = getPendingButtons(messageEl);
-            if (buttons.length >= expected) return { messageEl, buttons };
+            if (buttons.length >= expected) return { messageEl, buttons, aborted: false };
         }
         await sleep(120);
     }
-    return { messageEl, buttons };
+    return { messageEl, buttons, aborted: Boolean(signal?.aborted) };
 }
 
 function log(ctx, entry) {
@@ -396,6 +438,274 @@ function findLatestAssistantMessageId(ctx) {
     return -1;
 }
 
+function classifyRouterError(error) {
+    const message = String(error?.message || error || '');
+    if (/取消|cancel/i.test(message)) return ROUTER_ERROR_CODES.CANCELLED;
+    if (/超时|aborted|abort/i.test(message)) return ROUTER_ERROR_CODES.TIMEOUT;
+    if (/HTTP\s+\d+/i.test(message)) return ROUTER_ERROR_CODES.HTTP;
+    if (/返回内容为空/.test(message)) return ROUTER_ERROR_CODES.EMPTY;
+    return ROUTER_ERROR_CODES.REQUEST;
+}
+
+export function clearRouterCache() {
+    routerCache.clear();
+}
+
+export function getRouterCacheSize() {
+    return routerCache.size;
+}
+
+export function clearFullLlmCache() {
+    fullLlmCache.clear();
+}
+
+export function getFullLlmCacheSize() {
+    return fullLlmCache.size;
+}
+
+/**
+ * Call the dedicated fast Router LLM for a prepared stage-3 context.
+ * Always resolves (never throws); failures become a structured outcome that
+ * resolvePreparedRoute degrades deterministically.
+ */
+export async function callRouterLlmForPrepared({
+    ctx,
+    cfg,
+    prepared,
+    fetchImpl = globalThis.fetch,
+    useCache = true,
+    signal = null,
+}) {
+    const started = Date.now();
+    const candidates = prepared?.candidates || [];
+    if (!candidates.length) {
+        return {
+            ok: false,
+            errorCode: 'router.noCandidates',
+            error: '没有可用的候选规则，跳过 Router LLM',
+            latencyMs: 0,
+            cached: false,
+        };
+    }
+    let profileInfo;
+    try {
+        profileInfo = getProfile(ctx, cfg.routerLlm.profile);
+    } catch (error) {
+        return {
+            ok: false,
+            errorCode: ROUTER_ERROR_CODES.REQUEST,
+            error: String(error?.message || error),
+            latencyMs: Date.now() - started,
+            cached: false,
+        };
+    }
+    const configuredBase = prepared?.baseInfo?.configuredRuleId || '';
+    const baseHint = configuredBase && candidates.some((rule) => rule.id === configuredBase) ? configuredBase : '';
+    const cacheKey = buildRouterCacheKey({
+        parsed: prepared.parsed,
+        candidates,
+        baseRuleId: baseHint,
+        profile: `${cfg.routerLlm.profile}:${profileInfo.profile.model || ''}:${profileInfo.profile.api_url || ''}`,
+        routingMode: cfg.routingMode,
+    });
+    if (useCache && routerCache.has(cacheKey)) {
+        return { ...routerCache.get(cacheKey), latencyMs: 0, cached: true };
+    }
+    const messages = buildRouterMessages({
+        parsed: prepared.parsed,
+        candidates,
+        baseRuleId: baseHint,
+    });
+    try {
+        const routerProfile = { ...profileInfo.profile };
+        // Router uses a tiny token budget; never forward a reasoning effort
+        // setting from a shared profile or reasoning models may return empty
+        // content after spending all tokens on hidden reasoning.
+        delete routerProfile.reasoning_effort;
+        const result = await callChatCompletions({
+            profile: routerProfile,
+            messages,
+            llmSettings: cfg.routerLlm,
+            fetchImpl,
+            signal,
+        });
+        const validation = parseRouterOutput(result.content, candidates, prepared.allRules, {
+            excludedRuleIds: prepared.excludedRuleIds || [],
+        });
+        const latencyMs = Date.now() - started;
+        if (!validation.ok) {
+            return { ...validation, latencyMs, cached: false };
+        }
+        const outcome = {
+            ok: true,
+            ruleId: validation.ruleId,
+            reason: validation.reason,
+            latencyMs,
+            cached: false,
+        };
+        if (useCache) {
+            routerCache.set(cacheKey, { ...outcome });
+            while (routerCache.size > ROUTER_CACHE_LIMIT) {
+                routerCache.delete(routerCache.keys().next().value);
+            }
+        }
+        return outcome;
+    } catch (error) {
+        return {
+            ok: false,
+            errorCode: classifyRouterError(error),
+            error: String(error?.message || error),
+            latencyMs: Date.now() - started,
+            cached: false,
+        };
+    }
+}
+
+/**
+ * One-step full LLM for routingMode "llm_full": the Rewriter model receives
+ * all candidate capability cards + promptRules and returns {ruleId, reason, prompt}.
+ * Never throws; invalid JSON / rule / prompt becomes a structured failure so the
+ * caller can degrade to rules + normal Rewriter.
+ */
+export async function callFullLlmForPrepared({
+    ctx,
+    cfg,
+    prepared,
+    fetchImpl = globalThis.fetch,
+    useCache = true,
+    signal = null,
+}) {
+    const started = Date.now();
+    const candidates = prepared?.candidates || [];
+    if (!candidates.length) {
+        return {
+            ok: false,
+            errorCode: 'router.noCandidates',
+            error: '没有可用的候选规则，跳过全流程 LLM',
+            latencyMs: 0,
+            cached: false,
+        };
+    }
+    let profileInfo;
+    try {
+        profileInfo = getProfile(ctx, cfg.llm.profile);
+    } catch (error) {
+        return {
+            ok: false,
+            errorCode: ROUTER_ERROR_CODES.REQUEST,
+            error: String(error?.message || error),
+            latencyMs: Date.now() - started,
+            cached: false,
+        };
+    }
+    const cacheKey = buildFullLlmCacheKey({
+        parsed: prepared.parsed,
+        candidates,
+        profile: `${cfg.llm.profile}:${profileInfo.profile.model || ''}:${profileInfo.profile.api_url || ''}`,
+        routingMode: cfg.routingMode,
+    });
+    if (useCache && fullLlmCache.has(cacheKey)) {
+        return { ...fullLlmCache.get(cacheKey), latencyMs: 0, cached: true };
+    }
+    const messages = buildFullLlmMessages({ parsed: prepared.parsed, candidates });
+    try {
+        const result = await callChatCompletions({
+            profile: profileInfo.profile,
+            messages,
+            llmSettings: cfg.llm,
+            fetchImpl,
+            signal,
+        });
+        const validation = parseFullLlmOutput(result.content, candidates, prepared.allRules, {
+            excludedRuleIds: prepared.excludedRuleIds || [],
+        });
+        const latencyMs = Date.now() - started;
+        if (!validation.ok) {
+            return { ...validation, latencyMs, cached: false };
+        }
+        const outcome = {
+            ok: true,
+            ruleId: validation.ruleId,
+            reason: validation.reason,
+            prompt: validation.prompt,
+            latencyMs,
+            cached: false,
+        };
+        if (useCache) {
+            fullLlmCache.set(cacheKey, { ...outcome });
+            while (fullLlmCache.size > ROUTER_CACHE_LIMIT) {
+                fullLlmCache.delete(fullLlmCache.keys().next().value);
+            }
+        }
+        return outcome;
+    } catch (error) {
+        return {
+            ok: false,
+            errorCode: classifyRouterError(error),
+            error: String(error?.message || error),
+            latencyMs: Date.now() - started,
+            cached: false,
+        };
+    }
+}
+
+/** Unified route entry: local stages first, Router LLM only when stage 3 needs it. */
+export async function resolveRouteForBlock({
+    imgthink,
+    cfg,
+    ctx,
+    baseRuleId = '',
+    baseSource = '',
+    fetchImpl = globalThis.fetch,
+    useRouterCache = true,
+    signal = null,
+}) {
+    const normalizedCfg = normalizeAdapterSettings(cfg || {});
+    const prepared = prepareRoute({ imgthink, cfg: normalizedCfg, baseRuleId, baseSource });
+    let routerOutcome = null;
+    if (prepared.needsLlm) {
+        const callLlm = prepared.mode === 'llm_full' ? callFullLlmForPrepared : callRouterLlmForPrepared;
+        routerOutcome = await callLlm({
+            ctx,
+            cfg: normalizedCfg,
+            prepared,
+            fetchImpl,
+            useCache: useRouterCache,
+            signal,
+        });
+    }
+    const decision = resolvePreparedRoute(prepared, routerOutcome);
+    const rule = decision.rule || findRuleById(normalizedCfg, decision.ruleId) || null;
+    const fullPrompt = prepared.mode === 'llm_full' && decision.stage === 'full_llm' && routerOutcome?.ok
+        ? String(routerOutcome.prompt || '')
+        : '';
+    return {
+        ok: decision.stage !== 'error' && Boolean(rule),
+        prepared,
+        decision,
+        rule,
+        routerOutcome,
+        fullPrompt,
+    };
+}
+
+function explainRouterFailure(decision) {
+    if (!decision?.router?.attempted || decision.router.ok !== false) return '';
+    return `（智能选择失败：${decision.router.errorCode || 'unknown'}）`;
+}
+
+function abortAutoProcessesForMessage(messageId) {
+    const target = Number(messageId);
+    if (!Number.isFinite(target)) return;
+    for (const entry of autoProcessControllers.values()) {
+        if (entry.messageId === target) entry.controller.abort();
+    }
+}
+
+function abortAllAutoProcesses() {
+    for (const entry of autoProcessControllers.values()) entry.controller.abort();
+}
+
 /**
  * Process one assistant message. Exposed for tests / manual retry.
  * options: { force?: boolean, ctxOverride?: object, fetchImpl?: function, skipSave?: boolean }
@@ -430,12 +740,28 @@ export async function processMessage(messageId, options = {}) {
         return { ok: false, skipped: 'duplicate-legacy-placeholders', error: duplicateError };
     }
 
+    const initialSwipeId = Number(message.swipe_id ?? 0);
+    const initialMes = message.mes;
     inFlightMessages.add(scopeKey);
     attemptedMessages.add(scopeKey);
+    const autoAbortController = new AbortController();
+    autoProcessControllers.set(scopeKey, { controller: autoAbortController, messageId: Number(messageId) });
     if (attemptedMessages.size > 400) attemptedMessages.clear();
-    const summary = { ok: true, messageId, chatId, blocks: blocks.length, ready: 0, unmatched: 0, failed: 0, results: [] };
+    const summary = { ok: true, messageId, chatId, blocks: blocks.length, ready: 0, unmatched: 0, failed: 0, cancelled: 0, results: [] };
     try {
-        const { messageEl, buttons } = await waitForMessageAndButtons(messageId, blocks.length);
+        const { messageEl, buttons, aborted } = await waitForMessageAndButtons(
+            messageId,
+            blocks.length,
+            20000,
+            autoAbortController.signal,
+        );
+        if (aborted || autoAbortController.signal.aborted) {
+            summary.ok = false;
+            summary.cancelled = true;
+            summary.error = '会话或消息已变化，已取消本次自动改写';
+            log(ctx, { messageId, stage: 'process', status: 'info', message: summary.error });
+            return summary;
+        }
         if (!messageEl || buttons.length < blocks.length) {
             throw new Error(`等待 st-chatu8 图片占位按钮超时（需要 ${blocks.length} 个，只找到 ${buttons.length} 个；请确认占位符已编号去重且 st-chatu8 正常加载，必要时重新生成该回复）`);
         }
@@ -447,6 +773,7 @@ export async function processMessage(messageId, options = {}) {
             for (let i = 0; i < blocks.length; i += 1) disableButton(buttons[i], 'LLM 配置不可用');
             throw error;
         }
+        const baseBinding = resolveEffectiveBase(ctx);
 
         const results = new Array(blocks.length).fill(null);
         let cursor = 0;
@@ -463,87 +790,109 @@ export async function processMessage(messageId, options = {}) {
                     source: 'imgthink-adapter',
                 };
                 try {
-                    const style = extractStyleText(block.imgthink, cfg.matchFields);
-                    if (!style.text) {
-                        results[localIndex] = { status: 'unmatched', reason: 'no-style-fields', style };
-                        summary.unmatched += 1;
-                        disableButton(button, '未找到风格字段');
-                        log(ctx, {
-                            ...baseLog,
-                            stage: 'match',
-                            status: 'unmatched',
-                            message: `imgthink 中未找到匹配字段（${cfg.matchFields.join('、') || '整段 imgthink'}）`,
-                        });
+                    const routed = await resolveRouteForBlock({
+                        imgthink: block.imgthink,
+                        cfg,
+                        ctx,
+                        baseRuleId: baseBinding.baseRuleId,
+                        baseSource: baseBinding.baseSource,
+                        fetchImpl: options.fetchImpl || globalThis.fetch,
+                        signal: autoAbortController.signal,
+                    });
+                    if (autoAbortController.signal.aborted) {
+                        results[localIndex] = { status: 'cancelled' };
+                        summary.cancelled += 1;
                         summary.results.push(results[localIndex]);
                         continue;
                     }
-                    const matched = resolveRuleForStyle(cfg, style.text);
-                    if (!matched) {
-                        results[localIndex] = { status: 'unmatched', reason: 'no-rule', styleText: style.text };
+                    const decision = routed.decision;
+                    if (!routed.ok || !routed.rule) {
+                        results[localIndex] = { status: 'unmatched', reason: 'no-usable-rule', decision };
                         summary.unmatched += 1;
-                        const unmatchedMessage = cfg.unmatched === 'fallback'
-                            ? '未命中任何启用规则，且默认规则未选择或无效（请在设置→全局设置里配置默认规则）'
-                            : '未命中任何启用规则（可在设置→全局设置里启用默认规则处理）';
                         disableButton(button, '未匹配规则');
                         log(ctx, {
                             ...baseLog,
                             stage: 'match',
                             status: 'unmatched',
-                            message: `风格字段「${preview(style.text, 80)}」${unmatchedMessage}`,
+                            routeStage: decision.stage,
+                            reasonCode: decision.reasonCode,
+                            targetProfile: decision.targetProfile,
+                            router: decision.router,
+                            message: `${decision.reason || '当前规则集中没有可用规则'}${explainRouterFailure(decision)}`,
                         });
                         summary.results.push(results[localIndex]);
                         continue;
                     }
-                    const { rule } = matched;
+                    const { rule } = routed;
+                    const matchedBy = decision.matchedBy;
+                    const token = decision.token;
+                    const isFullLlm = decision.stage === 'full_llm' && Boolean(routed.fullPrompt);
                     log(ctx, {
                         ...baseLog,
                         stage: 'match',
                         status: 'matched',
                         ruleId: rule.id,
                         ruleName: rule.name,
-                        matchedBy: matched.matchedBy,
-                        token: matched.token,
+                        matchedBy,
+                        token,
                         targetProfile: rule.targetProfile,
-                        message: matched.isFallback
-                            ? `未命中链接规则，使用默认规则「${rule.name}」改写并路由`
-                            : '规则匹配成功，开始调用 LLM 改写提示词',
+                        routeStage: decision.stage,
+                        reasonCode: decision.reasonCode,
+                        reason: decision.reason,
+                        evidence: decision.evidence,
+                        router: decision.router,
+                        message: isFullLlm
+                            ? `${describeDecision(decision)}；已一步生成提示词`
+                            : `${describeDecision(decision)}；开始调用 LLM 改写提示词`,
                     });
-                    button.dataset.sirRewriting = '1';
-                    button.textContent = '生成提示词中…';
-                    const cacheKey = makeCacheKey({
-                        chatId,
-                        messageId,
-                        blockIndex: block.index,
-                        rule,
-                        imgthink: block.imgthink,
-                    });
-                    const generated = await generatePromptForRule({
-                        rule,
-                        imgthink: block.imgthink,
-                        profile: profileInfo.profile,
-                        settings: cfg,
-                        fetchImpl: options.fetchImpl || globalThis.fetch,
-                        cacheKey,
-                        useCache: true,
-                        onAttempt: (attempt) => {
-                            log(ctx, {
-                                ...baseLog,
-                                stage: 'llm',
-                                status: 'info',
-                                ruleName: rule.name,
-                                matchedBy: matched.matchedBy,
-                                token: matched.token,
-                                targetProfile: rule.targetProfile,
-                                message: `调用 LLM（第 ${attempt} 次）…`,
-                            });
-                        },
-                    });
+                    let generated;
+                    if (isFullLlm) {
+                        generated = {
+                            prompt: routed.fullPrompt,
+                            cached: Boolean(routed.routerOutcome?.cached),
+                            attempts: 1,
+                            finishReason: 'full_llm',
+                        };
+                    } else {
+                        button.dataset.sirRewriting = '1';
+                        button.textContent = '生成提示词中…';
+                        const cacheKey = makeCacheKey({
+                            chatId,
+                            messageId,
+                            blockIndex: block.index,
+                            rule,
+                            imgthink: block.imgthink,
+                        });
+                        generated = await generatePromptForRule({
+                            rule,
+                            imgthink: block.imgthink,
+                            profile: profileInfo.profile,
+                            settings: cfg,
+                            fetchImpl: options.fetchImpl || globalThis.fetch,
+                            cacheKey,
+                            useCache: true,
+                            signal: autoAbortController.signal,
+                            onAttempt: (attempt) => {
+                                log(ctx, {
+                                    ...baseLog,
+                                    stage: 'llm',
+                                    status: 'info',
+                                    ruleName: rule.name,
+                                    matchedBy,
+                                    token,
+                                    targetProfile: rule.targetProfile,
+                                    message: `调用 LLM（第 ${attempt} 次）…`,
+                                });
+                            },
+                        });
+                    }
                     results[localIndex] = {
                         status: 'ready',
                         rule,
-                        matchedBy: matched.matchedBy,
-                        token: matched.token,
-                        styleText: style.text,
+                        matchedBy,
+                        token,
+                        styleText: extractStyleText(block.imgthink, cfg.matchFields).text,
+                        decision,
                         prompt: generated.prompt,
                         cached: generated.cached,
                     };
@@ -554,22 +903,46 @@ export async function processMessage(messageId, options = {}) {
                         status: 'success',
                         ruleId: rule.id,
                         ruleName: rule.name,
-                        matchedBy: matched.matchedBy,
-                        token: matched.token,
+                        matchedBy,
+                        token,
                         targetProfile: rule.targetProfile,
+                        routeStage: decision.stage,
+                        reasonCode: decision.reasonCode,
                         promptPreview: preview(generated.prompt, 140),
-                        message: generated.cached ? '命中提示词缓存，准备交给本体生图' : `LLM 改写完成（${generated.prompt.length} 字符），准备交给本体生图`,
+                        message: isFullLlm
+                            ? (generated.cached
+                                ? '全流程 LLM 结果命中缓存，准备交给本体生图'
+                                : `全流程 LLM 已一步生成提示词（${generated.prompt.length} 字符），准备交给本体生图`)
+                            : (generated.cached
+                                ? '命中提示词缓存，准备交给本体生图'
+                                : `LLM 改写完成（${generated.prompt.length} 字符），准备交给本体生图`),
                     });
                 } catch (error) {
-                    results[localIndex] = { status: 'failed', error: String(error?.message || error) };
-                    summary.failed += 1;
-                    disableButton(button, '提示词失败');
-                    log(ctx, {
-                        ...baseLog,
-                        stage: 'llm',
-                        status: 'error',
-                        message: `提示词生成失败：${error?.message || error}`,
-                    });
+                    const errorMessage = String(error?.message || error);
+                    if (autoAbortController.signal.aborted || /已取消/.test(errorMessage)) {
+                        results[localIndex] = { status: 'cancelled' };
+                        summary.cancelled += 1;
+                        if (button?.dataset?.sirRewriting === '1') {
+                            delete button.dataset.sirRewriting;
+                            if (button.textContent === '生成提示词中…') button.textContent = '生成图片';
+                        }
+                        log(ctx, {
+                            ...baseLog,
+                            stage: 'llm',
+                            status: 'info',
+                            message: '会话或消息已变化，已取消该块的自动改写',
+                        });
+                    } else {
+                        results[localIndex] = { status: 'failed', error: errorMessage };
+                        summary.failed += 1;
+                        disableButton(button, '提示词失败');
+                        log(ctx, {
+                            ...baseLog,
+                            stage: 'llm',
+                            status: 'error',
+                            message: `提示词生成失败：${errorMessage}`,
+                        });
+                    }
                 }
                 summary.results.push(results[localIndex]);
             }
@@ -582,9 +955,21 @@ export async function processMessage(messageId, options = {}) {
             const result = results[i];
             if (result?.status === 'ready' && result.prompt) promptMap.set(blocks[i].pendingIndex, result.prompt);
         }
+        const isContextCurrent = () => Boolean(
+            ctx.chat?.[messageId] === message
+            && Number(message.swipe_id ?? 0) === initialSwipeId
+            && message.mes === initialMes,
+        );
+        if (!isContextCurrent()) {
+            summary.ok = false;
+            summary.cancelled = true;
+            summary.error = '会话或消息已变化，已取消本次自动改写';
+            log(ctx, { messageId, stage: 'process', status: 'info', message: summary.error });
+            return summary;
+        }
         if (promptMap.size === 0) {
             summary.ok = false;
-            summary.error = '没有可用的提示词结果';
+            summary.error = summary.cancelled > 0 ? '自动改写已取消' : '没有可用的提示词结果';
             return summary;
         }
 
@@ -592,7 +977,25 @@ export async function processMessage(messageId, options = {}) {
         // This is what lets st-chatu8's native cache/find-image flow recognize the
         // generated image after reloading the chat.
         const replaced = replacePendingPlaceholders(message.mes, promptMap);
-        ctx.chat[messageId].mes = replaced.text;
+        message.mes = replaced.text;
+        ctx.chat[messageId].mes = message.mes;
+        try {
+            if (Array.isArray(message.swipes) && initialSwipeId >= 0 && initialSwipeId < message.swipes.length) {
+                message.swipes[initialSwipeId] = message.mes;
+            }
+        } catch { /* ignore */ }
+        for (let i = 0; i < blocks.length; i += 1) {
+            const result = results[i];
+            if (result?.status !== 'ready') continue;
+            saveBlockDecision(message, {
+                swipeId: initialSwipeId,
+                blockIndex: blocks[i].index,
+                imgthink: blocks[i].imgthink,
+                prompt: result.prompt,
+                decision: result.decision,
+                model: resolveTargetModel(ctx?.extensionSettings?.['st-chatu8'], result.rule.targetProfile),
+            });
+        }
         if (!options.skipSave) {
             try {
                 if (typeof ctx.saveChat === 'function') await ctx.saveChat();
@@ -600,6 +1003,13 @@ export async function processMessage(messageId, options = {}) {
             } catch (error) {
                 console.warn('[st-image-router] 保存聊天失败：', error);
             }
+        }
+        if (autoAbortController.signal.aborted || ctx.chat?.[messageId] !== message || Number(message.swipe_id ?? 0) !== initialSwipeId) {
+            summary.ok = false;
+            summary.cancelled = true;
+            summary.error = '会话或消息已变化，已取消本次自动改写';
+            log(ctx, { messageId, stage: 'process', status: 'info', message: summary.error });
+            return summary;
         }
 
         // Update native buttons and click them in order. Interceptor will render
@@ -638,6 +1048,8 @@ export async function processMessage(messageId, options = {}) {
                 ruleName: result.rule.name,
                 matchedBy: result.matchedBy,
                 token: result.token,
+                routeStage: result.decision?.stage || '',
+                reasonCode: result.decision?.reasonCode || '',
                 messageId,
                 blockIndex: block.index,
                 chatId,
@@ -677,6 +1089,7 @@ export async function processMessage(messageId, options = {}) {
         toast('error', `imgthink 适配器：${summary.error}`);
         return summary;
     } finally {
+        autoProcessControllers.delete(scopeKey);
         inFlightMessages.delete(scopeKey);
         scheduleRouteRegenSync(180);
     }
@@ -684,8 +1097,21 @@ export async function processMessage(messageId, options = {}) {
 
 const ROUTE_REGEN_CLASS = 'sir-route-regen';
 const routeRegenBusy = new Set();
+const manualRouteControllers = new Map();
 let routeRegenSyncTimer = null;
 let routeRegenObserver = null;
+
+function abortManualReroutesForMessage(messageId) {
+    const target = Number(messageId);
+    if (!Number.isFinite(target)) return;
+    for (const entry of manualRouteControllers.values()) {
+        if (entry.messageId === target) entry.controller.abort();
+    }
+}
+
+function abortAllManualReroutes() {
+    for (const entry of manualRouteControllers.values()) entry.controller.abort();
+}
 
 function getMesIdFromElement(element) {
     try {
@@ -732,12 +1158,23 @@ function routeRegenTitle(block, kind) {
 function ensureRouteRegenStyles() {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
     try {
-        if (typeof document.getElementById === 'function' && document.getElementById('sir-route-regen-style')) return;
-        const style = document.createElement('style');
-        style.id = 'sir-route-regen-style';
-        style.textContent = `button.${ROUTE_REGEN_CLASS}::after{content:attr(data-label);}`;
+        let style = typeof document.getElementById === 'function' ? document.getElementById('sir-route-regen-style') : null;
+        if (!style) {
+            style = document.createElement('style');
+            style.id = 'sir-route-regen-style';
+        }
+        style.textContent = [
+            `button.${ROUTE_REGEN_CLASS}::after{content:attr(data-label);}`,
+            '.sir-route-panel{margin:8px 0 0;padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:rgba(128,128,128,.08);font-size:12px;line-height:1.6;display:flex;flex-direction:column;gap:6px;color:inherit}',
+            '.sir-route-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}',
+            '.sir-route-badge{font-weight:600;opacity:.92}',
+            '.sir-route-reason{opacity:.78;flex:1 1 220px;min-width:0;overflow-wrap:anywhere}',
+            '.sir-route-select{max-width:260px;font-size:12px;padding:2px 6px;border-radius:4px}',
+            '.sir-route-base-btn{font-size:12px;padding:2px 8px;border-radius:4px;cursor:pointer;border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit}',
+            '.sir-route-stale{color:#d97706}',
+        ].join('\n');
         const parent = document.head || document.documentElement || document.body;
-        if (parent && typeof parent.appendChild === 'function') parent.appendChild(style);
+        if (!style.parentElement && parent && typeof parent.appendChild === 'function') parent.appendChild(style);
     } catch { /* ignore */ }
 }
 
@@ -852,6 +1289,187 @@ function resolveRouteAnchor(nativeBtn) {
     return nativeBtn;
 }
 
+const STAGE_LABELS = {
+    override: '硬覆盖',
+    base: '基底',
+    rule: '规则',
+    llm: 'LLM 路由',
+    full_llm: '全流程 LLM',
+    fallback: '兜底',
+    manual: '手动指定',
+    error: '无可用规则',
+};
+
+function escapeHtmlText(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function getCtxCharacter(ctx) {
+    if (ctx?.groupId !== null && ctx?.groupId !== undefined && ctx?.groupId !== '') return null;
+    const rawId = ctx?.characterId;
+    if (rawId === null || rawId === undefined || rawId === '') return null;
+    const id = Number(rawId);
+    return Number.isInteger(id) ? (ctx.characters?.[id] ?? null) : null;
+}
+
+function bindRoutePanelEvents(panel) {
+    if (panel.dataset.sirBound === '1') return;
+    panel.dataset.sirBound = '1';
+    panel.addEventListener('change', (event) => {
+        const target = event.target;
+        const select = target?.closest?.('.sir-route-select');
+        if (!select) return;
+        const ruleId = String(select.value || '').trim();
+        if (!ruleId) return;
+        const messageId = Number(panel.dataset.sirMessageId);
+        const blockIndex = Number(select.dataset.blockIndex);
+        const nativeBtn = panel._sirNativeBtns?.get(blockIndex) || null;
+        panel.dataset.sirBusy = '1';
+        select.disabled = true;
+        handleRouteRegenClick(messageId, blockIndex, nativeBtn, null, { targetRuleId: ruleId })
+            .catch((error) => console.warn('[st-image-router] 指定规则重画异常：', error))
+            .finally(() => {
+                delete panel.dataset.sirBusy;
+                select.disabled = false;
+                select.value = '';
+                scheduleRouteRegenSync(140);
+            });
+    });
+    panel.addEventListener('click', async (event) => {
+        const target = event.target;
+        const btn = target?.closest?.('.sir-route-base-btn');
+        if (!btn) return;
+        const ctx = getCtx();
+        const messageId = Number(panel.dataset.sirMessageId);
+        const blockIndex = Number(btn.dataset.blockIndex);
+        const ruleId = String(btn.dataset.sirRuleId || '');
+        const message = ctx?.chat?.[messageId];
+        const block = message ? parseImageBlocks(message.mes).find((entry) => entry.index === blockIndex) : null;
+        if (!ctx || !message || !block) return;
+        const info = getBlockDecision(message, {
+            swipeId: Number(message.swipe_id ?? 0),
+            blockIndex,
+            imgthink: block.imgthink,
+            prompt: block.originalPrompt,
+        });
+        if (!info || info.stale || info.record.ruleId !== ruleId) {
+            toast('warning', '该图的决策已变化，请刷新后再设为角色基底');
+            scheduleRouteRegenSync(120);
+            return;
+        }
+        const character = getCtxCharacter(ctx);
+        if (!character) {
+            toast('warning', '当前没有可绑定的角色卡');
+            return;
+        }
+        writeCharacterBinding(character, ruleId);
+        const saved = await persistCharacterBinding(ctx, ctx.characterId);
+        if (saved) toast('success', `已将「${info.record.ruleName || ruleId}」设为当前角色的基底规则`);
+        else toast('error', '保存角色卡基底失败，请查看控制台日志');
+        scheduleRouteRegenSync(100);
+    });
+}
+
+/**
+ * Per-message decision panel placed AFTER .mes_text (never inside it), so the
+ * visible badge/select/button text cannot pollute st-chatu8's logical text key.
+ */
+function syncRoutePanel({ ctx, cfg, mesEl, messageId, message, blocks, blockButtons }) {
+    const textEl = mesEl.querySelector('.mes_text');
+    // In SillyTavern .mes_text lives inside .mes_block, so the panel inserted
+    // after .mes_text is usually NOT a direct child of .mes. Query descendants
+    // and require that the panel belongs to this message DOM node.
+    let panel = Array.from(mesEl.querySelectorAll?.('.sir-route-panel') || []).find((child) => (
+        child.dataset?.sirMessageId === String(messageId) && child.closest?.('.mes') === mesEl
+    )) || null;
+    const swipeId = Number(message.swipe_id ?? 0);
+    const rows = [];
+    for (const block of blocks) {
+        if (block.hasPlaceholder) continue;
+        const info = getBlockDecision(message, {
+            swipeId,
+            blockIndex: block.index,
+            imgthink: block.imgthink,
+            prompt: block.originalPrompt,
+        });
+        if (!info && !blockButtons.has(block.index)) continue;
+        rows.push({ block, info });
+    }
+    if (!rows.length) {
+        if (panel) panel.remove();
+        return null;
+    }
+    if (!panel) {
+        panel = document.createElement('div');
+        panel.className = 'sir-route-panel';
+        panel.dataset.sirMessageId = String(messageId);
+        bindRoutePanelEvents(panel);
+    }
+    if (textEl) {
+        if (panel.previousElementSibling !== textEl) textEl.insertAdjacentElement('afterend', panel);
+    } else if (panel.parentElement !== mesEl) {
+        mesEl.appendChild(panel);
+    }
+    panel._sirNativeBtns = blockButtons;
+    const character = getCtxCharacter(ctx);
+    const characterBase = readCharacterBinding(character).baseRuleId;
+    const usableRules = cfg.rules.filter(ruleIsUsable);
+    const signature = hashText(JSON.stringify({
+        swipeId,
+        characterBase,
+        rules: usableRules.map((r) => [r.id, r.name, r.targetProfile]),
+        rows: rows.map(({ block, info }) => [
+            block.index,
+            info?.record?.ruleId || '',
+            info?.record?.ruleName || '',
+            info?.record?.stage || '',
+            info?.record?.reason || '',
+            info?.record?.reasonCode || '',
+            Boolean(info?.stale),
+            info ? info.staleReasons.join(',') : '',
+        ]),
+    }));
+    if (panel.dataset.sirSignature === signature && panel.innerHTML.trim()) {
+        if (panel.dataset.sirBusy !== '1') {
+            panel.querySelectorAll?.('.sir-route-select').forEach((select) => { select.disabled = false; });
+        }
+        return panel;
+    }
+    panel.dataset.sirSignature = signature;
+    panel.innerHTML = rows.map(({ block, info }) => {
+        const record = info?.record || null;
+        const stale = Boolean(info?.stale);
+        const rule = record?.ruleId ? findRuleById(cfg, record.ruleId) : null;
+        const ruleName = record?.ruleName || rule?.name || '';
+        const stageLabel = record ? (STAGE_LABELS[record.stage] || record.stage || '未知阶段') : '';
+        let statusNote = '';
+        if (!record) statusNote = '历史图片：没有决策记录';
+        else if (stale) statusNote = '决策已过期（imgthink 或提示词已改动）';
+        else if (!rule || !ruleIsUsable(rule)) statusNote = '该规则当前已不可用';
+        const badge = record
+            ? `图 ${block.index + 1} · ${escapeHtmlText(ruleName || record.ruleId)} · ${escapeHtmlText(stageLabel)}${rule && rule.id === characterBase ? ' · 角色基底' : ''}`
+            : `图 ${block.index + 1} · 历史图片`;
+        const reason = record?.reason || record?.reasonCode || '';
+        const reasonLine = [statusNote, reason].filter(Boolean).join(' · ');
+        const options = usableRules.map((r) => (
+            `<option value="${escapeHtmlText(r.id)}">${escapeHtmlText(r.name || r.id)} → ${escapeHtmlText(r.targetProfile)}</option>`
+        )).join('');
+        const canSetBase = Boolean(record && !stale && rule && ruleIsUsable(rule) && character && rule.id !== characterBase);
+        return `<div class="sir-route-row" data-block-index="${block.index}">
+          <span class="sir-route-badge">${badge}</span>
+          <span class="sir-route-reason${stale ? ' sir-route-stale' : ''}">${escapeHtmlText(reasonLine)}</span>
+          <select class="sir-route-select" data-block-index="${block.index}" aria-label="改用其他规则重画">${'<option value="">改用其他规则重画…</option>'}${options}</select>
+          ${canSetBase ? `<button type="button" class="sir-route-base-btn" data-block-index="${block.index}" data-sir-rule-id="${escapeHtmlText(rule.id)}">设为角色基底</button>` : ''}
+        </div>`;
+    }).join('');
+    return panel;
+}
+
 /**
  * Add two companion buttons after every native st-chatu8 image button group:
  *   route   (R channel inverted)  -> reuse stored final prompt / route
@@ -865,10 +1483,12 @@ export function syncRouteRegenButtons(ctxOverride = null) {
     const allOwn = Array.from(root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`));
     if (!ctx || !cfg.enabled) {
         allOwn.forEach((btn) => btn.remove());
+        root.querySelectorAll('.sir-route-panel').forEach((panel) => panel.remove());
         return 0;
     }
     ensureRouteRegenStyles();
     const used = new Set();
+    const usedPanels = new Set();
     let created = 0;
     for (const mesEl of root.querySelectorAll('.mes')) {
         const messageId = getMesIdFromElement(mesEl);
@@ -880,9 +1500,11 @@ export function syncRouteRegenButtons(ctxOverride = null) {
         const textEl = mesEl.querySelector('.mes_text') || mesEl;
         const nativeButtons = Array.from(textEl.querySelectorAll('button.image-tag-button'));
         if (!nativeButtons.length) continue;
+        const blockButtons = new Map();
         nativeButtons.forEach((nativeBtn, position) => {
             const block = findBlockForNativeButton(blocks, nativeBtn, position);
             if (!block) return;
+            blockButtons.set(block.index, nativeBtn);
             const anchor = resolveRouteAnchor(nativeBtn);
             const ownByKind = {};
             for (const spec of ROUTE_REGEN_SPECS) {
@@ -937,9 +1559,14 @@ export function syncRouteRegenButtons(ctxOverride = null) {
                 }
             }
         });
+        const panel = syncRoutePanel({ ctx, cfg, mesEl, messageId, message, blocks, blockButtons });
+        if (panel) usedPanels.add(panel);
     }
     for (const own of root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`)) {
         if (!used.has(own)) own.remove();
+    }
+    for (const panel of root.querySelectorAll('.sir-route-panel')) {
+        if (!usedPanels.has(panel)) panel.remove();
     }
     return created;
 }
@@ -955,6 +1582,7 @@ function scheduleRouteRegenSync(delay = 140) {
 
 async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, options = {}) {
     const forceLlm = options.forceLlm === true;
+    const targetRuleId = String(options.targetRuleId || '').trim();
     const ctx = getCtx();
     if (!ctx) {
         toast('error', 'SillyTavern 上下文不可用');
@@ -965,13 +1593,14 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
         toast('warning', 'imgthink 适配器未启用');
         return;
     }
-    const busyKey = `${messageId}:${blockIndex}`;
-    if (routeRegenBusy.has(busyKey)) return;
     const message = ctx.chat?.[messageId];
     if (!message || typeof message.mes !== 'string') {
         toast('error', '找不到对应消息');
         return;
     }
+    const initialSwipeId = Number(message.swipe_id ?? 0);
+    const busyKey = `${String(ctx.chatId || '')}:${messageId}:${initialSwipeId}:${blockIndex}`;
+    if (routeRegenBusy.has(busyKey)) return;
     const block = parseImageBlocks(message.mes).find((entry) => entry.index === blockIndex);
     if (!block) {
         toast('error', '找不到该生图块，请刷新页面后重试');
@@ -979,94 +1608,196 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
     }
 
     if (block.hasPlaceholder) {
+        if (targetRuleId) {
+            toast('info', '该图尚未自动改写，请等待自动处理完成后再改用其他规则');
+            return;
+        }
         toast('info', 'imgthink 适配器：该块尚未改写，正在调用 LLM 改写并按规则生图…');
         await processMessage(messageId, { force: true, ctxOverride: ctx });
         scheduleRouteRegenSync();
         return;
     }
 
-    const style = extractStyleText(block.imgthink, cfg.matchFields);
-    if (!style.text) {
-        toast('error', `imgthink 中没有找到匹配字段：${cfg.matchFields.join('、') || '（整段）'}`);
-        return;
-    }
-    const matched = resolveRuleForStyle(cfg, style.text);
-    if (!matched) {
-        const errorText = cfg.unmatched === 'fallback'
-            ? '该图未命中任何启用规则，且默认规则未选择或无效（请在设置→全局设置里选择默认规则）'
-            : '该图未命中任何启用规则（可在设置→全局设置里启用「使用默认规则」）';
-        toast('error', errorText);
-        log(ctx, { messageId, blockIndex, stage: 'manual-route', status: 'error', message: `手动路由：${errorText}` });
-        return;
-    }
-    const rule = matched.rule;
+    const initialImgthinkHash = hashText(block.imgthink);
+    const initialPromptText = String(block.originalPrompt || '');
+    const isContextCurrent = () => {
+        if (ctx.chat?.[messageId] !== message) return false;
+        if (Number(message.swipe_id ?? 0) !== initialSwipeId) return false;
+        const currentBlock = parseImageBlocks(message.mes).find((entry) => entry.index === blockIndex);
+        return Boolean(
+            currentBlock
+            && hashText(currentBlock.imgthink) === initialImgthinkHash
+            && String(currentBlock.originalPrompt || '') === initialPromptText,
+        );
+    };
+
     routeRegenBusy.add(busyKey);
-    const baseLabel = ownBtn.dataset?.sirBaseLabel || ownBtn.dataset?.label || ownBtn.textContent || (forceLlm ? '重新改写' : '路由生图');
+    const abortController = new AbortController();
+    manualRouteControllers.set(busyKey, { controller: abortController, messageId: Number(messageId) });
+    const baseLabel = ownBtn?.dataset?.sirBaseLabel || ownBtn?.dataset?.label || ownBtn?.textContent || (forceLlm ? '重新改写' : '路由生图');
     const setOwnLabel = (label) => {
+        if (!ownBtn) return;
         if (ownBtn.dataset) ownBtn.dataset.label = label;
         if (!ownBtn.dataset || !ownBtn.dataset.sirKind) ownBtn.textContent = label;
     };
     try {
+        let rule;
+        let decision;
+        let fullPrompt = '';
+        if (targetRuleId) {
+            rule = findRuleById(cfg, targetRuleId);
+            if (!rule || !ruleIsUsable(rule)) {
+                const errorText = `指定规则不存在、已停用或缺少目标档案 / 提示词规则：${targetRuleId}`;
+                toast('error', errorText);
+                log(ctx, {
+                    messageId,
+                    blockIndex,
+                    stage: 'manual-route',
+                    status: 'error',
+                    message: `改用规则失败：${errorText}`,
+                });
+                return;
+            }
+            decision = makeManualDecision(rule, {
+                ruleSetId: cfg.activeRuleSetId,
+                reason: `用户指定规则「${rule.name || rule.id}」重画（跳过自动路由）`,
+            });
+        } else {
+            const baseBinding = resolveEffectiveBase(ctx);
+            const routed = await resolveRouteForBlock({
+                imgthink: block.imgthink,
+                cfg,
+                ctx,
+                baseRuleId: baseBinding.baseRuleId,
+                baseSource: baseBinding.baseSource,
+                fetchImpl: globalThis.fetch,
+                signal: abortController.signal,
+            });
+            decision = routed.decision;
+            rule = routed.rule;
+            fullPrompt = routed.fullPrompt || '';
+            if (!routed.ok || !rule) {
+                const errorText = `${decision.reason || '当前规则集中没有可用规则'}${explainRouterFailure(decision)}`;
+                toast('error', errorText);
+                log(ctx, {
+                    messageId,
+                    blockIndex,
+                    stage: 'manual-route',
+                    status: 'error',
+                    routeStage: decision.stage,
+                    reasonCode: decision.reasonCode,
+                    router: decision.router,
+                    message: `手动路由失败：${errorText}`,
+                });
+                return;
+            }
+        }
+        if (abortController.signal.aborted) {
+            const stale = new Error('聊天内容或滑动位置已变化，已取消本次重画');
+            stale.code = 'STALE_CONTEXT';
+            throw stale;
+        }
+        const matchedBy = decision.matchedBy;
+        const token = decision.token || '';
+        const forceRewrite = forceLlm || Boolean(targetRuleId);
         let prompt = String(block.originalPrompt || '').trim();
         let reused = true;
-        const validation = forceLlm
-            ? { ok: false, error: '重新改写：要求重新调用 LLM 生成提示词' }
-            : validateGeneratedPrompt(prompt, rule);
+        const validation = fullPrompt
+            ? { ok: false, error: '全流程 LLM 已生成新提示词' }
+            : (forceRewrite
+                ? { ok: false, error: targetRuleId ? '指定规则重画：要求重新调用 LLM 生成提示词' : '重新改写：要求重新调用 LLM 生成提示词' }
+                : validateGeneratedPrompt(prompt, rule));
         if (!validation.ok) {
             reused = false;
-            ownBtn.disabled = true;
-            if (ownBtn.dataset) ownBtn.dataset.sirBusy = '1';
+            if (ownBtn) ownBtn.disabled = true;
+            if (ownBtn?.dataset) ownBtn.dataset.sirBusy = '1';
             setOwnLabel('改写中…');
-            const { profile } = getProfile(ctx, cfg.llm.profile);
-            log(ctx, {
-                messageId,
-                blockIndex: block.index,
-                stage: 'manual-route',
-                status: 'info',
-                ruleName: rule.name,
-                targetProfile: rule.targetProfile,
-                message: forceLlm
-                    ? '重新改写并路由：开始调用 LLM 重新生成提示词'
-                    : `手动路由：已存提示词不适用当前规则（${validation.error}），重新调用 LLM 改写`,
-            });
-            const generated = await generatePromptForRule({
-                rule,
-                imgthink: block.imgthink,
-                profile,
-                settings: cfg,
-                fetchImpl: globalThis.fetch,
-                useCache: false,
-            });
-            prompt = generated.prompt;
-            const replaced = replaceBlockPrompt(message.mes, block.index, prompt);
-            if (replaced.changed) {
-                message.mes = replaced.text;
-                try {
-                    const sid = Number(message.swipe_id ?? 0);
-                    if (Array.isArray(message.swipes) && sid >= 0 && sid < message.swipes.length) {
-                        message.swipes[sid] = message.mes;
-                    }
-                } catch { /* ignore */ }
-                try {
-                    if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-                    else if (typeof ctx.saveChatConditional === 'function') await ctx.saveChatConditional();
-                } catch (error) {
-                    console.warn('[st-image-router] 手动路由改写后保存聊天失败：', error);
-                }
+            if (fullPrompt) {
+                prompt = fullPrompt;
+                log(ctx, {
+                    messageId,
+                    blockIndex: block.index,
+                    stage: 'manual-route',
+                    status: 'info',
+                    ruleName: rule.name,
+                    targetProfile: rule.targetProfile,
+                    routeStage: decision.stage,
+                    reasonCode: decision.reasonCode,
+                    message: `全流程 LLM 已一步选模并生成提示词：${rule.name || rule.id}`,
+                });
+            } else {
+                const { profile } = getProfile(ctx, cfg.llm.profile);
+                log(ctx, {
+                    messageId,
+                    blockIndex: block.index,
+                    stage: 'manual-route',
+                    status: 'info',
+                    ruleName: rule.name,
+                    targetProfile: rule.targetProfile,
+                    routeStage: decision.stage,
+                    reasonCode: decision.reasonCode,
+                    message: targetRuleId
+                        ? `改用规则「${rule.name || rule.id}」重画：开始调用 LLM 重新生成提示词`
+                        : (forceLlm
+                            ? '重新改写并路由：开始调用 LLM 重新生成提示词'
+                            : `手动路由：已存提示词不适用当前规则（${validation.error}），重新调用 LLM 改写`),
+                });
+                const generated = await generatePromptForRule({
+                    rule,
+                    imgthink: block.imgthink,
+                    profile,
+                    settings: cfg,
+                    fetchImpl: globalThis.fetch,
+                    useCache: false,
+                    signal: abortController.signal,
+                });
+                prompt = generated.prompt;
             }
+        }
+        if (!isContextCurrent()) {
+            const stale = new Error('聊天内容或滑动位置已变化，已取消本次重画');
+            stale.code = 'STALE_CONTEXT';
+            throw stale;
         }
         const stSettings = ctx.extensionSettings?.['st-chatu8'];
         const model = resolveTargetModel(stSettings, rule.targetProfile);
         if (!model) throw new Error(`目标档案「${rule.targetProfile}」未配置可解析的模型`);
         if (!nativeBtn?.isConnected) throw new Error('对应的本体生图按钮已不在页面中，请刷新后重试');
+        if (!reused) {
+            const replaced = replaceBlockPrompt(message.mes, block.index, prompt);
+            if (replaced.changed) {
+                message.mes = replaced.text;
+                try {
+                    if (Array.isArray(message.swipes) && initialSwipeId >= 0 && initialSwipeId < message.swipes.length) {
+                        message.swipes[initialSwipeId] = message.mes;
+                    }
+                } catch { /* ignore */ }
+            }
+        }
+        saveBlockDecision(message, {
+            swipeId: initialSwipeId,
+            blockIndex: block.index,
+            imgthink: block.imgthink,
+            prompt,
+            decision,
+            model,
+        });
+        try {
+            if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+            else if (typeof ctx.saveChatConditional === 'function') await ctx.saveChatConditional();
+        } catch (error) {
+            console.warn('[st-image-router] 手动路由改写后保存聊天失败：', error);
+        }
         registerPendingRoute({
             prompt,
             targetProfile: rule.targetProfile,
             model,
             ruleId: rule.id,
             ruleName: rule.name,
-            matchedBy: matched.matchedBy,
-            token: matched.token,
+            matchedBy,
+            token,
+            routeStage: decision.stage,
+            reasonCode: decision.reasonCode,
             messageId,
             blockIndex: block.index,
             chatId: String(ctx.chatId || ''),
@@ -1077,8 +1808,10 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
         nativeBtn.disabled = false;
         delete nativeBtn.dataset.sirRewriting;
         nativeBtn.click();
-        const modePrefix = forceLlm ? '重新改写并路由' : '手动路由生图';
-        const fallbackNote = matched.isFallback ? `（未命中，使用默认规则「${rule.name}」）` : '';
+        const modePrefix = targetRuleId
+            ? `改用规则「${rule.name || rule.id}」重画`
+            : (forceLlm ? '重新改写并路由' : '手动路由生图');
+        const decisionNote = describeDecision(decision);
         log(ctx, {
             messageId,
             blockIndex: block.index,
@@ -1086,34 +1819,39 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
             status: 'success',
             ruleId: rule.id,
             ruleName: rule.name,
-            matchedBy: matched.matchedBy,
-            token: matched.token,
+            matchedBy,
+            token,
             targetProfile: rule.targetProfile,
+            routeStage: decision.stage,
+            reasonCode: decision.reasonCode,
+            reason: decision.reason,
+            evidence: decision.evidence,
+            router: decision.router,
             promptPreview: preview(prompt),
             message: reused
-                ? `${modePrefix}${fallbackNote}：复用已改写提示词（未调用 LLM），已交给目标档案`
-                : `${modePrefix}${fallbackNote}：已重新调用 LLM ${forceLlm ? '生成新的提示词' : '改写'}，已交给目标档案`,
+                ? `${modePrefix}：复用已改写提示词（未调用 LLM）；${decisionNote}`
+                : `${modePrefix}：已重新调用 LLM 生成提示词；${decisionNote}`,
         });
-        const via = matched.isFallback ? `默认规则「${rule.name}」` : '规则';
         toast('success', reused
-            ? `已复用现有提示词，按${via}路由到「${rule.targetProfile}」`
-            : `${forceLlm ? '已重新调用 LLM 改写' : '已重新改写'}提示词，按${via}路由到「${rule.targetProfile}」`);
+            ? `已复用现有提示词，按「${rule.name}」路由到「${rule.targetProfile}」`
+            : `${targetRuleId ? '已改用指定规则改写' : (forceLlm ? '已重新调用 LLM 改写' : '已重新改写')}提示词，按「${rule.name}」路由到「${rule.targetProfile}」`);
     } catch (error) {
-        const messageText = String(error?.message || error);
+        const rawMessageText = String(error?.message || error);
+        const stale = error?.code === 'STALE_CONTEXT' || abortController.signal.aborted || /已取消/.test(rawMessageText);
+        const messageText = stale ? '聊天内容或滑动位置已变化，已取消本次重画' : rawMessageText;
         log(ctx, {
             messageId,
-            blockIndex: block.index,
+            blockIndex,
             stage: 'manual-route',
-            status: 'error',
-            ruleName: rule.name,
-            targetProfile: rule.targetProfile,
-            message: `手动路由失败：${messageText}`,
+            status: stale ? 'info' : 'error',
+            message: stale ? messageText : `手动路由失败：${messageText}`,
         });
-        toast('error', `路由生图失败：${messageText}`);
+        toast(stale ? 'info' : 'error', stale ? messageText : `路由生图失败：${messageText}`);
     } finally {
         routeRegenBusy.delete(busyKey);
-        ownBtn.disabled = false;
-        if (ownBtn.dataset) delete ownBtn.dataset.sirBusy;
+        manualRouteControllers.delete(busyKey);
+        if (ownBtn) ownBtn.disabled = false;
+        if (ownBtn?.dataset) delete ownBtn.dataset.sirBusy;
         setOwnLabel(baseLabel);
     }
 }
@@ -1168,11 +1906,15 @@ export function installPromptAdapterEngine(win = globalThis) {
         es.on(et.CHARACTER_MESSAGE_RENDERED || 'character_message_rendered', onMessage);
         es.on(et.MESSAGE_SWIPED || 'message_swiped', (id) => {
             const targetId = id ?? findLatestAssistantMessageId(ctx);
+            abortAutoProcessesForMessage(targetId);
+            abortManualReroutesForMessage(targetId);
             preparePendingPlaceholderTokens(ctx, targetId);
             scheduleMessage(targetId, 250);
             scheduleRouteRegenSync(320);
         });
         es.on(et.MESSAGE_EDITED || 'message_edited', (id) => {
+            if (id !== null && id !== undefined) abortAutoProcessesForMessage(id);
+            if (id !== null && id !== undefined) abortManualReroutesForMessage(id);
             preparePendingPlaceholderTokens(ctx, id);
             scheduleMessage(id, 250);
             scheduleRouteRegenSync(320);
@@ -1187,10 +1929,14 @@ export function installPromptAdapterEngine(win = globalThis) {
             scheduleLatestAssistant(450);
             scheduleRouteRegenSync(600);
         });
-        es.on(et.CHAT_CHANGED || 'chat_changed', () => setTimeout(() => {
-            scanRecentMessages();
-            scheduleRouteRegenSync(250);
-        }, 900));
+        es.on(et.CHAT_CHANGED || 'chat_changed', () => {
+            abortAllAutoProcesses();
+            abortAllManualReroutes();
+            setTimeout(() => {
+                scanRecentMessages();
+                scheduleRouteRegenSync(250);
+            }, 900);
+        });
 
         if (!clickGuardBound && typeof document !== 'undefined') {
             clickGuardBound = true;
@@ -1237,15 +1983,46 @@ export async function testImgthinkWithLlm({ imgthink, ctxOverride = null, fetchI
     if (!ctx) return { ok: false, error: 'SillyTavern context 不可用' };
     const cfg = normalizeAdapterSettings(ctx.extensionSettings?.[SETTINGS_KEY] || {});
     const style = extractStyleText(imgthink, cfg.matchFields);
-    if (!style.text) {
-        return { ok: false, error: `imgthink 中没有找到匹配字段：${cfg.matchFields.join('、') || '（整段）'}`, style };
+    const baseBinding = resolveEffectiveBase(ctx);
+    const routed = await resolveRouteForBlock({
+        imgthink,
+        cfg,
+        ctx,
+        baseRuleId: baseBinding.baseRuleId,
+        baseSource: baseBinding.baseSource,
+        fetchImpl,
+        useRouterCache: false,
+    });
+    const decision = routed.decision;
+    const parsed = routed.prepared?.parsed || { fields: {}, entries: [], unparsed: [] };
+    if (!routed.ok || !routed.rule) {
+        return {
+            ok: false,
+            error: `${decision.reason || '当前规则集中没有可用规则'}${explainRouterFailure(decision)}`,
+            style,
+            parsed,
+            decision,
+            matched: null,
+        };
     }
-    const matched = resolveRuleForStyle(cfg, style.text);
-    if (!matched) {
-        const error = cfg.unmatched === 'fallback'
-            ? `风格字段「${preview(style.text, 80)}」没有命中任何启用规则，且默认规则未选择或无效`
-            : `风格字段「${preview(style.text, 80)}」没有命中任何启用规则`;
-        return { ok: false, error, style, matched: null };
+    const matched = { rule: routed.rule, decision, matchedBy: decision.matchedBy, token: decision.token, isFallback: Boolean(decision.isFallback) };
+    if (routed.fullPrompt) {
+        return {
+            ok: true,
+            style,
+            parsed,
+            rule: { id: matched.rule.id, name: matched.rule.name, targetProfile: matched.rule.targetProfile },
+            decision,
+            matchedBy: matched.matchedBy,
+            token: matched.token,
+            isFallback: Boolean(matched.isFallback),
+            router: decision.router,
+            prompt: routed.fullPrompt,
+            elapsedMs: decision.router.latencyMs || 0,
+            attempts: 1,
+            finishReason: 'full_llm',
+            usedFullLlm: true,
+        };
     }
     try {
         const { profile } = getProfile(ctx, cfg.llm.profile);
@@ -1261,17 +2038,29 @@ export async function testImgthinkWithLlm({ imgthink, ctxOverride = null, fetchI
         return {
             ok: true,
             style,
+            parsed,
             rule: { id: matched.rule.id, name: matched.rule.name, targetProfile: matched.rule.targetProfile },
+            decision,
             matchedBy: matched.matchedBy,
             token: matched.token,
             isFallback: Boolean(matched.isFallback),
+            router: decision.router,
             prompt: generated.prompt,
             elapsedMs: Date.now() - started,
             attempts: generated.attempts,
             finishReason: generated.finishReason,
         };
     } catch (error) {
-        return { ok: false, error: String(error?.message || error), style, rule: matched.rule, matchedBy: matched.matchedBy, token: matched.token };
+        return {
+            ok: false,
+            error: String(error?.message || error),
+            style,
+            parsed,
+            decision,
+            rule: matched.rule,
+            matchedBy: matched.matchedBy,
+            token: matched.token,
+        };
     }
 }
 
@@ -1279,4 +2068,9 @@ export const __engineTest__ = {
     getPendingPromptCacheSize,
     clearPromptCache,
     getPendingRoutes,
+    getRouterCacheSize,
+    clearRouterCache,
+    getFullLlmCacheSize,
+    clearFullLlmCache,
+    handleRouteRegenClick,
 };

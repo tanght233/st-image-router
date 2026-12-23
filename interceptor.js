@@ -49,6 +49,8 @@ export function registerPendingRoute(entry) {
         ruleName: String(entry.ruleName ?? ''),
         matchedBy: String(entry.matchedBy ?? ''),
         token: String(entry.token ?? ''),
+        routeStage: String(entry.routeStage ?? ''),
+        reasonCode: String(entry.reasonCode ?? ''),
         messageId: entry.messageId,
         blockIndex: entry.blockIndex,
         chatId: String(entry.chatId ?? ''),

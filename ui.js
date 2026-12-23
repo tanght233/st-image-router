@@ -10,11 +10,22 @@ import {
     createDefaultAdapterSettings,
     parseLineList,
     normalizeRule,
+    normalizeCondition,
+    conditionHasCriteria,
+    ruleRegexErrors,
     escapeRegExp,
     serializeRuleSet,
     parseImportedRuleSet,
+    resolveEffectiveBase,
+    readCharacterBinding,
+    writeCharacterBinding,
+    persistCharacterBinding,
+    readChatBinding,
+    writeChatBinding,
+    persistChatBinding,
 } from './adapter.js';
 import { testImgthinkWithLlm } from './engine.js';
+import { ruleIsUsable } from './router.js';
 import { resolveTargetModel } from './workflow.js';
 
 const NAV_TAB_ID = 'image-router';
@@ -25,6 +36,22 @@ let observer = null;
 let ensureScheduled = false;
 let testerBusy = false;
 const expandedRuleIds = new Set();
+const STAGE_LABEL = {
+    override: '硬覆盖',
+    base: '基底',
+    rule: '规则',
+    llm: 'LLM 路由',
+    full_llm: '全流程 LLM',
+    fallback: '兜底',
+    manual: '手动指定',
+    error: '无可用规则',
+};
+const ROUTING_MODE_SUMMARY = {
+    rule: '只按规则选模型：不调用 Router 小模型，也不用基底。直接按硬覆盖和规则匹配；都没命中就用最终兜底规则。',
+    hybrid: '基底优先（推荐）：先看硬覆盖；否则有角色/会话基底就直接沿用；只有没绑定或基底不适合时才调用 Router LLM，再不行回退规则与兜底。',
+    llm: '每张图都让 AI 选模型：不使用基底捷径；每张图都调用 Router LLM 读能力卡片来选，失败、超时或乱答会自动回退规则与兜底。',
+    llm_full: '全流程 LLM：不使用基底；把“选模型”和“写提示词”合并成一次 Rewriter 模型调用。模型会同时看到完整画面、能力卡与各规则写法，直接返回规则 id 和最终提示词；格式不符或失败时自动回退到规则引擎 + 普通 Rewriter。',
+};
 
 function getCtx() {
     try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; }
@@ -68,24 +95,24 @@ function ruleSetOptions(cfg) {
     )).join('');
 }
 
-function defaultRuleOptions(cfg) {
+function fallbackRuleOptions(cfg) {
     const rules = Array.isArray(cfg?.rules) ? cfg.rules : [];
-    const selected = String(cfg?.defaultRuleId || '').trim();
-    const valid = selected && rules.some((rule) => rule.id === selected);
+    const selected = String(cfg?.fallbackRuleId || '').trim();
+    const valid = selected && rules.some((rule) => rule.id === selected && String(rule.targetProfile || '').trim() && String(rule.promptRule || '').trim());
     const items = rules.map((rule) => {
         const target = String(rule.targetProfile || '').trim();
         const state = rule.enabled === false ? '（已停用）' : '';
         return `<option value="${escapeHtml(rule.id)}"${rule.id === selected ? ' selected' : ''}>${escapeHtml(rule.name || '未命名规则')}${state}${target ? ` → ${escapeHtml(target)}` : ''}</option>`;
     });
-    const placeholder = `<option value=""${selected ? '' : ' selected'}>— 未选择 —</option>`;
+    const placeholder = `<option value=""${selected ? '' : ' selected'}>— 不设置（仅在仍有可用规则时取第一条） —</option>`;
     const stale = selected && !valid
         ? `<option value="${escapeHtml(selected)}" selected>（当前规则集已无此规则，请重新选择）</option>`
         : '';
     return placeholder + stale + items.join('');
 }
 
-function hasValidDefaultRule(cfg) {
-    const id = String(cfg?.defaultRuleId || '').trim();
+function hasValidFallbackRule(cfg) {
+    const id = String(cfg?.fallbackRuleId || '').trim();
     if (!id) return false;
     const rule = (cfg?.rules || []).find((entry) => entry && entry.id === id);
     return Boolean(rule && String(rule.targetProfile || '').trim() && String(rule.promptRule || '').trim());
@@ -103,11 +130,13 @@ function makeUniqueRuleSetName(cfg, baseName) {
 
 function persist(ctx, nextSettings) {
     const clean = normalizeAdapterSettings(nextSettings);
-    if (clean.unmatched === 'fallback' && !hasValidDefaultRule(clean)) {
+    if ((clean.routingMode !== 'rule' || clean.fallbackRuleId) && !hasValidFallbackRule(clean)) {
         const rules = clean.rules || [];
         const usable = (rule) => rule && String(rule.targetProfile || '').trim() && String(rule.promptRule || '').trim();
         const pick = rules.find((rule) => rule.enabled !== false && usable(rule)) || rules.find(usable);
-        clean.defaultRuleId = pick ? pick.id : '';
+        clean.fallbackRuleId = pick ? pick.id : '';
+        clean.defaultRuleId = clean.fallbackRuleId;
+        clean.unmatched = clean.fallbackRuleId ? 'fallback' : 'skip';
     }
     ctx.extensionSettings[SETTINGS_KEY] = clean;
     try { ctx.saveSettingsDebounced?.(); } catch { /* ignore */ }
@@ -137,24 +166,147 @@ function llmProfileOptions(st, selected) {
     return items.map((name) => `<option value="${escapeHtml(name)}"${name === selected ? ' selected' : ''}>${escapeHtml(name)}${st?.llm_profiles?.[name]?.model ? ` — ${escapeHtml(st.llm_profiles[name].model)}` : ''}</option>`).join('');
 }
 
+function currentCharacter(ctx) {
+    if (ctx?.groupId !== null && ctx?.groupId !== undefined && ctx?.groupId !== '') return null;
+    const rawId = ctx?.characterId;
+    if (!ctx || rawId === null || rawId === undefined || rawId === '') return null;
+    const id = Number(rawId);
+    return Number.isInteger(id) ? (ctx.characters?.[id] || null) : null;
+}
+
+function allOfToText(allOf) {
+    return (Array.isArray(allOf) ? allOf : [])
+        .map((clause) => (Array.isArray(clause) ? clause.join(' || ') : String(clause ?? '')))
+        .join('\n');
+}
+
+function parseAllOfText(value) {
+    return String(value ?? '')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+            const parts = line.split(/\s+\|\|\s+/).map((part) => part.trim()).filter(Boolean);
+            return parts.length > 1 ? parts : (parts[0] || '');
+        })
+        .filter(Boolean);
+}
+
+function conditionFieldsHtml(prefix, condition) {
+    const c = normalizeCondition(condition || {});
+    return `
+        <label class="sir2-field">
+          <span class="sir2-field-label">字段范围 <span class="sir2-field-hint">每行一个；留空继承全局匹配字段；* 表示整段 imgthink</span></span>
+          <textarea class="sir2-mono" data-rule-field="${prefix}.fields" rows="2" placeholder="画风判断&#10;画风锁">${escapeHtml(c.fields.join('\n'))}</textarea>
+        </label>
+        <label class="sir2-field">
+          <span class="sir2-field-label">allOf 全部满足 <span class="sir2-field-hint">每行一个子句；子句内多个 OR 词条用 || 分隔</span></span>
+          <textarea class="sir2-mono" data-rule-field="${prefix}.allOf" rows="2" placeholder="写实 || 真人 || 摄影&#10;硬核 || 露骨 || R18">${escapeHtml(allOfToText(c.allOf))}</textarea>
+        </label>
+        <label class="sir2-field">
+          <span class="sir2-field-label">anyOf 任一命中 <span class="sir2-field-hint">每行一个词条；普通字面量，或 /pattern/flags 正则</span></span>
+          <textarea class="sir2-mono" data-rule-field="${prefix}.anyOf" rows="2" placeholder="写实&#10;/摄影|海报/i">${escapeHtml(c.anyOf.join('\n'))}</textarea>
+        </label>
+        <label class="sir2-field">
+          <span class="sir2-field-label">exclude 命中即排除 <span class="sir2-field-hint">每行一个词条，不命中才通过</span></span>
+          <textarea class="sir2-mono" data-rule-field="${prefix}.exclude" rows="2" placeholder="二次元&#10;赛璐璐">${escapeHtml(c.exclude.join('\n'))}</textarea>
+        </label>
+        <label class="sir2-field">
+          <span class="sir2-field-label">字段非空 <span class="sir2-field-hint">每行一个字段名；识别“无 / 无文字 / none”等空值</span></span>
+          <textarea class="sir2-mono" data-rule-field="${prefix}.fieldsNonEmpty" rows="2" placeholder="画面文字">${escapeHtml(c.fieldsNonEmpty.join('\n'))}</textarea>
+        </label>`;
+}
+
+function conditionSummaryChips(condition) {
+    const c = normalizeCondition(condition || {});
+    const chips = [];
+    if (!conditionHasCriteria(c)) chips.push('<span class="sir2-chip sir2-chip-muted">无条件</span>');
+    if (c.fields.length) chips.push(`<span class="sir2-chip">字段：${escapeHtml(c.fields.slice(0, 3).join('、'))}${c.fields.length > 3 ? ` +${c.fields.length - 3}` : ''}</span>`);
+    if (c.fieldsNonEmpty.length) chips.push(`<span class="sir2-chip">非空：${escapeHtml(c.fieldsNonEmpty.slice(0, 2).join('、'))}</span>`);
+    if (c.allOf.length) chips.push(`<span class="sir2-chip">ALL ${c.allOf.length} 组</span>`);
+    if (c.anyOf.length) chips.push(`<span class="sir2-chip">ANY：${escapeHtml(c.anyOf.slice(0, 2).join('、'))}${c.anyOf.length > 2 ? ` +${c.anyOf.length - 2}` : ''}</span>`);
+    if (c.exclude.length) chips.push(`<span class="sir2-chip sir2-chip-warn">NOT：${escapeHtml(c.exclude.slice(0, 2).join('、'))}${c.exclude.length > 2 ? ` +${c.exclude.length - 2}` : ''}</span>`);
+    return chips;
+}
+
+function characterBaseOptions(cfg, selected) {
+    const rules = Array.isArray(cfg?.rules) ? cfg.rules : [];
+    const items = rules.map((rule) => {
+        const state = rule.enabled === false ? '（已停用）' : '';
+        return `<option value="${escapeHtml(rule.id)}"${rule.id === selected ? ' selected' : ''}>${escapeHtml(rule.name || rule.id)}${state} → ${escapeHtml(rule.targetProfile || '未选档案')}</option>`;
+    });
+    const stale = selected && !rules.some((rule) => rule.id === selected)
+        ? `<option value="${escapeHtml(selected)}" selected>（当前规则集已无此规则：${escapeHtml(selected)}）</option>`
+        : '';
+    return `<option value=""${selected ? '' : ' selected'}>— 不绑定 —</option>${stale}${items.join('')}`;
+}
+
+function chatBaseOptions(cfg, chatBinding) {
+    const current = chatBinding.baseMode === 'rule' ? `rule:${chatBinding.baseRuleId}` : chatBinding.baseMode;
+    const rules = Array.isArray(cfg?.rules) ? cfg.rules : [];
+    const items = rules.map((rule) => {
+        const value = `rule:${rule.id}`;
+        const state = rule.enabled === false ? '（已停用）' : '';
+        return `<option value="${escapeHtml(value)}"${value === current ? ' selected' : ''}>本会话固定：${escapeHtml(rule.name || rule.id)}${state} → ${escapeHtml(rule.targetProfile || '未选档案')}</option>`;
+    });
+    let stale = '';
+    if (chatBinding.baseMode === 'rule' && (!chatBinding.baseRuleId || !rules.some((rule) => rule.id === chatBinding.baseRuleId))) {
+        stale = `<option value="${escapeHtml(current)}" selected>（本会话引用的规则已不存在：${escapeHtml(chatBinding.baseRuleId || '未选择')}）</option>`;
+    }
+    return `
+      <option value="inherit"${current === 'inherit' ? ' selected' : ''}>继承角色卡基底</option>
+      <option value="none"${current === 'none' ? ' selected' : ''}>本会话不使用基底</option>
+      ${stale}${items.join('')}`;
+}
+
+function baseStatus(ctx, cfg) {
+    const effective = resolveEffectiveBase(ctx);
+    if (cfg.routingMode !== 'hybrid') {
+        return {
+            effective,
+            valid: false,
+            text: cfg.routingMode === 'rule'
+                ? '当前是「只按规则选模型」：不使用基底，也不调用 Router。'
+                : (cfg.routingMode === 'llm_full'
+                    ? '当前是「全流程 LLM」：不使用基底捷径，每张图由 Rewriter 模型一次完成选模型和写提示词。'
+                    : '当前是「每张图都让 AI 选模型」：不使用基底捷径，每张图都会调用 Router 选模型。'),
+        };
+    }
+    if (effective.baseSource === 'none') {
+        return { effective, valid: false, text: '当前会话已设为「不使用基底」：不会直接沿用固定模型，每张图都会重新选择模型。' };
+    }
+    if (!effective.baseRuleId) {
+        return { effective, valid: false, text: '当前未绑定基底：不会直接沿用固定模型，每张图都会按当前模式重新选择模型。' };
+    }
+    const rule = (cfg.rules || []).find((entry) => entry && entry.id === effective.baseRuleId) || null;
+    const sourceLabel = effective.baseSource === 'chat' ? '当前会话' : '角色卡';
+    if (!rule) {
+        return { effective, valid: false, text: `⚠ 基底失效：${sourceLabel}绑定的规则「${effective.baseRuleId}」不在当前规则集中，会自动改用其他规则。` };
+    }
+    if (!ruleIsUsable(rule)) {
+        return { effective, valid: false, text: `⚠ 基底失效：${sourceLabel}绑定的规则「${rule.name || rule.id}」已停用或缺少目标档案 / 提示词规则，会自动改用其他规则。` };
+    }
+    return {
+        effective,
+        valid: true,
+        text: `当前生效基底：「${rule.name || rule.id}」→ ${rule.targetProfile}（来源：${sourceLabel}）。未命中硬覆盖且基底短板未触发时会直接沿用，仍会调用 Rewriter 改写提示词。`,
+    };
+}
+
 function ruleHtml(rule, index) {
     const st = getStSettings(getCtx());
     const expanded = expandedRuleIds.has(rule.id);
-    const keywords = Array.isArray(rule.keywords) ? rule.keywords : [];
-    const regexes = Array.isArray(rule.regex) ? rule.regex : [];
-    const summary = [];
-    if (keywords.length) {
-        const head = keywords.slice(0, 3).join('、');
-        summary.push(`<span class="sir2-chip">关键词：${escapeHtml(head)}${keywords.length > 3 ? ` +${keywords.length - 3}` : ''}</span>`);
-    } else {
-        summary.push('<span class="sir2-chip sir2-chip-muted">无关键词</span>');
-    }
-    if (regexes.length) summary.push(`<span class="sir2-chip">正则 ${regexes.length} 条</span>`);
+    const summary = conditionSummaryChips(rule.match);
+    const regexErrors = ruleRegexErrors(rule);
+    if (regexErrors.length) summary.push(`<span class="sir2-chip sir2-chip-warn">无效正则 ${regexErrors.length}</span>`);
+    if (rule.override) summary.push('<span class="sir2-chip sir2-chip-accent">硬覆盖</span>');
+    if (rule.baseReject) summary.push('<span class="sir2-chip sir2-chip-warn">基底短板</span>');
     if (rule.targetProfile) {
         summary.push(`<span class="sir2-chip sir2-chip-accent">→ ${escapeHtml(rule.targetProfile)}</span>`);
     } else {
         summary.push('<span class="sir2-chip sir2-chip-warn">未选择目标档案</span>');
     }
+    if (!String(rule.capabilityCard || '').trim()) summary.push('<span class="sir2-chip sir2-chip-warn">缺少能力卡</span>');
     if (!String(rule.promptRule || '').trim()) summary.push('<span class="sir2-chip sir2-chip-warn">缺少提示词规则</span>');
     return `
     <div class="sir2-rule${rule.enabled ? '' : ' sir2-rule-disabled'}${expanded ? ' sir2-rule-expanded' : ' sir2-rule-collapsed'}" data-rule-id="${escapeHtml(rule.id)}">
@@ -167,7 +319,7 @@ function ruleHtml(rule, index) {
           <span class="sir2-switch-label">启用</span>
         </label>
         <input type="text" class="sir2-rule-name" data-rule-field="name" value="${escapeHtml(rule.name)}" placeholder="规则名，例如：写实 → Krea2" aria-label="规则名称">
-        <label class="sir2-priority" title="数值越大越先匹配">
+        <label class="sir2-priority" title="数值越大越先匹配；同分按列表顺序（硬覆盖与普通规则都按此排序）">
           <span>优先级</span>
           <input type="number" data-rule-field="priority" value="${escapeHtml(rule.priority)}" step="1" aria-label="规则优先级">
         </label>
@@ -179,13 +331,24 @@ function ruleHtml(rule, index) {
       </div>
       ${expanded ? `
       <div class="sir2-rule-grid">
-        <label class="sir2-field">
-          <span class="sir2-field-label">关键词 <span class="sir2-field-hint">每行一个，包含匹配，不区分大小写</span></span>
-          <textarea data-rule-field="keywords" rows="3" placeholder="写实&#10;photorealistic">${escapeHtml((rule.keywords || []).join('\n'))}</textarea>
+        ${regexErrors.length ? `<div class="sir2-hint sir2-field-full">⚠ 无效正则会按不命中处理且不会报错中断出图；请修正：${escapeHtml(regexErrors.map((e) => `${e.scope} ${e.term}（${e.error}）`).join('；'))}</div>` : ''}
+        <div class="sir2-field-full sir2-cond-title"><b>普通匹配条件（match）</b> <span class="sir2-field-hint">对象内各组按 AND 组合；空条件永不命中；同分保持列表顺序</span></div>
+        ${conditionFieldsHtml('match', rule.match)}
+        <label class="sir2-field sir2-field-full">
+          <span class="sir2-field-label">能力卡片 <span class="sir2-field-hint">2–3 句，写给 Router LLM：适用什么、不适用什么；不要写“最强/全能”这类无区分度描述</span></span>
+          <textarea data-rule-field="capabilityCard" rows="3" placeholder="擅长……；不擅长……">${escapeHtml(rule.capabilityCard || '')}</textarea>
         </label>
-        <label class="sir2-field">
-          <span class="sir2-field-label">正则 <span class="sir2-field-hint">每行一条，可写 /pattern/flags</span></span>
-          <textarea class="sir2-mono" data-rule-field="regex" rows="3" placeholder="/写实摄影|写实人像/i">${escapeHtml((rule.regex || []).join('\n'))}</textarea>
+        <div class="sir2-field-full sir2-cond-title"><b>硬覆盖（override）</b> <span class="sir2-field-hint">阶段 1：条件命中时强制锁定本规则，优先于基底与 LLM；条件为空表示不启用</span></div>
+        ${conditionFieldsHtml('override.when', rule.override?.when)}
+        <label class="sir2-field sir2-field-full">
+          <span class="sir2-field-label">硬覆盖原因 <span class="sir2-field-hint">写入决策解释与日志，例如：画面含文字排版</span></span>
+          <input type="text" data-rule-field="override.reason" value="${escapeHtml(rule.override?.reason || '')}" placeholder="画面含文字，需要 Qwen 排版能力">
+        </label>
+        <div class="sir2-field-full sir2-cond-title"><b>基底短板（baseReject）</b> <span class="sir2-field-hint">仅在本规则作为 hybrid 基底时检查；命中则基底失效并进入阶段 3（本规则本轮不再作为候选，除非是最终兜底）</span></div>
+        ${conditionFieldsHtml('baseReject.when', rule.baseReject?.when)}
+        <label class="sir2-field sir2-field-full">
+          <span class="sir2-field-label">基底短板原因 <span class="sir2-field-hint">例如：基底不适合硬核 R18</span></span>
+          <input type="text" data-rule-field="baseReject.reason" value="${escapeHtml(rule.baseReject?.reason || '')}" placeholder="基底不适合硬核 R18 交互">
         </label>
         <label class="sir2-field">
           <span class="sir2-field-label">目标 ComfyUI 档案</span>
@@ -216,6 +379,9 @@ function logsHtml(settings) {
         const chips = [];
         if (entry.ruleName) chips.push(`<span class="sir2-chip sir2-chip-accent">规则「${escapeHtml(entry.ruleName)}」</span>`);
         if (entry.token) chips.push(`<span class="sir2-chip">命中「${escapeHtml(entry.token)}」</span>`);
+        if (entry.routeStage) chips.push(`<span class="sir2-chip">阶段：${escapeHtml(entry.routeStage)}</span>`);
+        if (entry.reasonCode) chips.push(`<span class="sir2-chip">${escapeHtml(entry.reasonCode)}</span>`);
+        if (entry.router?.attempted) chips.push(`<span class="sir2-chip${entry.router.ok === false ? ' sir2-chip-warn' : ''}">Router ${entry.router.ok ? '成功' : `失败（${escapeHtml(entry.router.errorCode || 'unknown')}）`}</span>`);
         if (entry.targetProfile) chips.push(`<span class="sir2-chip">→ ${escapeHtml(entry.targetProfile)}</span>`);
         if (entry.messageId != null) chips.push(`<span class="sir2-chip sir2-chip-muted">消息 #${escapeHtml(entry.messageId)}</span>`);
         if (entry.blockIndex != null) chips.push(`<span class="sir2-chip sir2-chip-muted">图 ${escapeHtml(Number(entry.blockIndex) + 1)}</span>`);
@@ -239,6 +405,10 @@ function buildPaneHtml(ctx) {
     const hostClick = st?.zidongdianji === true || st?.zidongdianji === 'true' || st?.zidongdianji2 === true || st?.zidongdianji2 === 'true';
     const sortedRules = cfg.rules;
     const activeRuleSet = getActiveRuleSet(cfg);
+    const character = currentCharacter(ctx);
+    const characterBinding = readCharacterBinding(character);
+    const chatBinding = readChatBinding(ctx);
+    const baseInfo = baseStatus(ctx, cfg);
     return `
     <div class="sir2-wrap">
       <div class="sir2-hero">
@@ -246,7 +416,7 @@ function buildPaneHtml(ctx) {
           <div class="sir2-hero-icon" aria-hidden="true">✦</div>
           <div class="sir2-hero-text">
             <div class="sir2-title">imgthink 提示词适配器</div>
-            <div class="sir2-sub">读取 <code>&lt;imgthink&gt;</code> 画面规划 → 人类链接规则 → LLM 按规则改写 → 智绘姬本体生图并插图</div>
+            <div class="sir2-sub">读取 <code>&lt;imgthink&gt;</code> 全字段 → 选模型（规则 / 基底 / Router）→ 改写成生图提示词 → 智绘姬本体生图并插图</div>
           </div>
         </div>
         <label class="sir2-switch sir2-enable-switch" title="启用后自动处理带 imgthink 的回复">
@@ -261,7 +431,7 @@ function buildPaneHtml(ctx) {
           <span class="sir2-notice-title">宿主状态</span>
           <span class="sir2-pill ${hostAuto ? 'sir2-pill-warn' : 'sir2-pill-ok'}"><span class="sir2-dot" aria-hidden="true"></span>自动 LLM 生图 ${hostAuto ? '开启（建议关闭）' : '已关闭'}</span>
           <span class="sir2-pill ${hostClick ? 'sir2-pill-warn' : 'sir2-pill-ok'}"><span class="sir2-dot" aria-hidden="true"></span>自动点击 ${hostClick ? '开启（建议关闭）' : '已关闭'}</span>
-          <button type="button" class="sir2-btn sir2-btn-ghost sir2-btn-sm sir2-host-off-btn" id="sir2-host-off">关闭宿主自动 LLM 生图与自动点击</button>
+          <button type="button" class="sir2-btn sir2-btn-ghost sir2-btn-sm sir2-host-off-btn" id="sir2-host-off">${hostAuto || hostClick ? '关闭宿主自动 LLM 生图与自动点击' : '开启宿主自动 LLM 生图与自动点击'}</button>
         </div>
         <div class="sir2-hint">适配器由插件自己读取新消息、调用 LLM 改写并在改写完成后触发生图按钮；不需要宿主自动 LLM 生图。请选择只输出 imgthink 的聊天预设（例如 imgthink 适配器预设）。</div>
       </div>
@@ -270,49 +440,147 @@ function buildPaneHtml(ctx) {
         <div class="sir2-section-head">
           <div class="sir2-section-heading"><span class="sir2-section-icon" aria-hidden="true">⚙</span><h4>全局设置</h4></div>
         </div>
-        <div class="sir2-grid">
-          <label class="sir2-field">
-            <span class="sir2-field-label">匹配字段 <span class="sir2-field-hint">每行一个；留空表示匹配整段 imgthink</span></span>
-            <textarea data-global="matchFields" rows="2" placeholder="画风判断&#10;画风锁">${escapeHtml(cfg.matchFields.join('\n'))}</textarea>
-          </label>
-          <label class="sir2-field">
-            <span class="sir2-field-label">LLM API 配置 <span class="sir2-field-hint">来自智绘姬 LLM 设置</span></span>
-            <select data-global="llm.profile">${llmProfileOptions(st, cfg.llm.profile)}</select>
-          </label>
-          <label class="sir2-field">
-            <span class="sir2-field-label">每消息 LLM 并发数 <span class="sir2-field-hint">1–5</span></span>
-            <input type="number" data-global="concurrency" min="1" max="5" value="${escapeHtml(cfg.concurrency)}">
-          </label>
-          <label class="sir2-field">
-            <span class="sir2-field-label">失败重试次数 <span class="sir2-field-hint">0–3</span></span>
-            <input type="number" data-global="retries" min="0" max="3" value="${escapeHtml(cfg.retries)}">
-          </label>
-          <label class="sir2-field">
-            <span class="sir2-field-label">LLM 最大输出 tokens</span>
-            <input type="number" data-global="llm.maxTokens" min="128" max="32768" step="128" value="${escapeHtml(cfg.llm.maxTokens)}">
-          </label>
-          <label class="sir2-field">
-            <span class="sir2-field-label">LLM 超时（秒）</span>
-            <input type="number" data-global="llm.timeoutMsSec" min="5" max="600" value="${escapeHtml(Math.round(cfg.llm.timeoutMs / 1000))}">
-          </label>
-          <label class="sir2-check sir2-field-full">
+        <div class="sir2-subcard">
+          <div class="sir2-subcard-head">
+            <h5><span class="sir2-step">1</span>怎么挑模型</h5>
+            <span class="sir2-badge">只决定“选哪个模型”，不替 Rewriter 写提示词</span>
+          </div>
+          <div class="sir2-hint">四种方式都会先检查规则的「硬覆盖」；选中模型后都要生成最终生图提示词。普通方式再用一次 Rewriter，全流程模式则把它合并进同一次调用。</div>
+          <div class="sir2-mode-grid" role="radiogroup" aria-label="怎么挑模型">
+            <label class="sir2-mode-card">
+              <input type="radio" name="sir2-routing-mode" data-global="routingMode" value="rule"${cfg.routingMode === 'rule' ? ' checked' : ''}>
+              <span class="sir2-mode-card-body">
+                <span class="sir2-mode-head"><span class="sir2-mode-radio" aria-hidden="true"></span><span class="sir2-mode-card-title">只按规则选模型</span><span class="sir2-mode-tag">最省 token</span></span>
+                <span class="sir2-mode-card-desc">不调用 Router 小模型，也不用基底。直接按硬覆盖和规则匹配；都没命中就用最终兜底规则。</span>
+              </span>
+            </label>
+            <label class="sir2-mode-card">
+              <input type="radio" name="sir2-routing-mode" data-global="routingMode" value="hybrid"${cfg.routingMode === 'hybrid' ? ' checked' : ''}>
+              <span class="sir2-mode-card-body">
+                <span class="sir2-mode-head"><span class="sir2-mode-radio" aria-hidden="true"></span><span class="sir2-mode-card-title">基底优先，异常再智能选</span><span class="sir2-mode-tag sir2-mode-tag-accent">推荐</span></span>
+                <span class="sir2-mode-card-desc">先看硬覆盖；否则有角色 / 会话基底就直接沿用；只有没绑定或基底不适合时才调用 Router LLM。画风最稳，也少花 Router 调用。</span>
+              </span>
+            </label>
+            <label class="sir2-mode-card">
+              <input type="radio" name="sir2-routing-mode" data-global="routingMode" value="llm"${cfg.routingMode === 'llm' ? ' checked' : ''}>
+              <span class="sir2-mode-card-body">
+                <span class="sir2-mode-head"><span class="sir2-mode-radio" aria-hidden="true"></span><span class="sir2-mode-card-title">每张图都让 AI 选模型</span><span class="sir2-mode-tag">最灵活</span></span>
+                <span class="sir2-mode-card-desc">不用基底捷径。每张图都调用一次 Router LLM 读能力卡片来选；失败、超时或乱答会自动回退规则与兜底。</span>
+              </span>
+            </label>
+            <label class="sir2-mode-card">
+              <input type="radio" name="sir2-routing-mode" data-global="routingMode" value="llm_full"${cfg.routingMode === 'llm_full' ? ' checked' : ''}>
+              <span class="sir2-mode-card-body">
+                <span class="sir2-mode-head"><span class="sir2-mode-radio" aria-hidden="true"></span><span class="sir2-mode-card-title">全流程 LLM：一步选模 + 写词</span><span class="sir2-mode-tag">一步完成</span></span>
+                <span class="sir2-mode-card-desc">不用基底和 Router。让 Rewriter 模型一次读完整画面、能力卡和各规则写法，直接给出所选规则与最终提示词；格式不符或失败会自动回退规则引擎 + 普通 Rewriter。</span>
+              </span>
+            </label>
+          </div>
+          <div class="sir2-mode-note"><span class="sir2-mode-note-label">当前生效</span>${escapeHtml(ROUTING_MODE_SUMMARY[cfg.routingMode] || ROUTING_MODE_SUMMARY.rule)}</div>
+          <div class="sir2-subgrid">
+            <label class="sir2-field">
+              <span class="sir2-field-label">最终兜底规则 <span class="sir2-field-hint">以上方式都没选出可用规则时，最后用它；按它的目标档案和提示词规则执行（停用的规则也能作为显式兜底）。</span></span>
+              <select data-global="fallbackRuleId">${fallbackRuleOptions(cfg)}</select>
+            </label>
+            ${(cfg.routingMode !== 'rule' || cfg.fallbackRuleId) && !hasValidFallbackRule(cfg)
+                ? '<div class="sir2-hint">⚠ 当前规则集里没有有效的最终兜底规则；保存时会自动选一条可用规则。若整个规则集都没有可用规则，出图会明确报错。</div>'
+                : ''}
+          </div>
+        </div>
+
+        <div class="sir2-subcard${cfg.routingMode === 'rule' || cfg.routingMode === 'llm_full' ? ' sir2-subcard-muted' : ''}">
+          <div class="sir2-subcard-head">
+            <h5><span class="sir2-step">2</span>Router LLM <span class="sir2-subcard-title-hint">只负责“选哪个模型”</span></h5>
+            <span class="sir2-badge">需要时才调用</span>
+          </div>
+          <div class="sir2-hint">「每张图都让 AI 选模型」时每张图调用一次；「基底优先」时只有没绑定或基底不可用才调用。它只返回规则 id，不写提示词，建议用快速、非推理模型（96 tokens 足够）。「全流程 LLM」不会用这个 Router，而是直接让 Rewriter 模型一次完成。</div>
+          <div class="sir2-grid sir2-router-grid">
+            <label class="sir2-field">
+              <span class="sir2-field-label">API 配置 <span class="sir2-field-hint">来自智绘姬 LLM 设置</span></span>
+              <select data-global="routerLlm.profile">${llmProfileOptions(st, cfg.routerLlm.profile)}</select>
+            </label>
+            <label class="sir2-field">
+              <span class="sir2-field-label">最大输出 tokens <span class="sir2-field-hint">32–512，默认 96</span></span>
+              <input type="number" data-global="routerLlm.maxTokens" min="32" max="512" step="8" value="${escapeHtml(cfg.routerLlm.maxTokens)}">
+            </label>
+            <label class="sir2-field">
+              <span class="sir2-field-label">超时（秒） <span class="sir2-field-hint">1–15；超时自动降级</span></span>
+              <input type="number" data-global="routerLlm.timeoutMsSec" min="1" max="15" step="1" value="${escapeHtml(Math.max(1, Math.round(cfg.routerLlm.timeoutMs / 1000)))}">
+            </label>
+            <label class="sir2-field">
+              <span class="sir2-field-label">Temperature <span class="sir2-field-hint">0–1，建议 0</span></span>
+              <input type="number" data-global="routerLlm.temperature" min="0" max="1" step="0.1" value="${escapeHtml(cfg.routerLlm.temperature)}">
+            </label>
+          </div>
+          ${cfg.routingMode === 'rule'
+              ? '<div class="sir2-hint sir2-subcard-note">当前选择「只按规则选模型」，Router 不会运行；之后切到上面另外两种方式即可自动生效。</div>'
+              : (cfg.routingMode === 'llm_full'
+                  ? '<div class="sir2-hint sir2-subcard-note">当前选择「全流程 LLM」，选模和写词合并到 Rewriter 的一次调用中，这里不会运行；切回其他模式后此卡片配置生效。</div>'
+                  : '')}
+        </div>
+
+        <div class="sir2-subcard">
+          <div class="sir2-subcard-head">
+            <h5><span class="sir2-step">3</span>Rewriter LLM <span class="sir2-subcard-title-hint">负责把 imgthink 写成生图提示词</span></h5>
+            <span class="sir2-badge">每张图都会用</span>
+          </div>
+          <div class="sir2-hint">普通模式下，选定模型后用它按该规则的提示词规则生成本次最终提示词；命中缓存或手动复用合格提示词时才跳过。它和上面的 Router 是两套独立配置。选择「全流程 LLM」时，本次调用会同时读能力卡和各规则写法，一次产出所选规则与最终提示词。</div>
+          <div class="sir2-grid sir2-rewriter-grid">
+            <label class="sir2-field">
+              <span class="sir2-field-label">API 配置 <span class="sir2-field-hint">来自智绘姬 LLM 设置</span></span>
+              <select data-global="llm.profile">${llmProfileOptions(st, cfg.llm.profile)}</select>
+            </label>
+            <label class="sir2-field">
+              <span class="sir2-field-label">最大输出 tokens <span class="sir2-field-hint">128–32768，默认 4096</span></span>
+              <input type="number" data-global="llm.maxTokens" min="128" max="32768" step="128" value="${escapeHtml(cfg.llm.maxTokens)}">
+            </label>
+            <label class="sir2-field">
+              <span class="sir2-field-label">超时（秒） <span class="sir2-field-hint">5–600，默认 120</span></span>
+              <input type="number" data-global="llm.timeoutMsSec" min="5" max="600" value="${escapeHtml(Math.round(cfg.llm.timeoutMs / 1000))}">
+            </label>
+            <label class="sir2-field">
+              <span class="sir2-field-label">每消息并发数 <span class="sir2-field-hint">1–5</span></span>
+              <input type="number" data-global="concurrency" min="1" max="5" value="${escapeHtml(cfg.concurrency)}">
+            </label>
+            <label class="sir2-field">
+              <span class="sir2-field-label">失败重试次数 <span class="sir2-field-hint">0–3</span></span>
+              <input type="number" data-global="retries" min="0" max="3" value="${escapeHtml(cfg.retries)}">
+            </label>
+          </div>
+          <label class="sir2-check">
             <input type="checkbox" data-global="cache"${cfg.cache ? ' checked' : ''}>
             <span>缓存已生成的提示词 <span class="sir2-hint-inline">同消息、同规则、同 imgthink 不重复调用 LLM</span></span>
           </label>
+        </div>
+
+        <details class="sir2-advanced">
+          <summary>高级：旧规则默认匹配字段</summary>
+          <div class="sir2-advanced-body">
+            <div class="sir2-hint">通常不用改。只影响没有单独填写「字段范围」的旧规则和条件；每行一个字段名，留空表示读取整段 imgthink。</div>
+            <label class="sir2-field">
+              <span class="sir2-field-label">默认匹配字段</span>
+              <textarea data-global="matchFields" rows="2" placeholder="画风判断&#10;画风锁">${escapeHtml(cfg.matchFields.join('\n'))}</textarea>
+            </label>
+          </div>
+        </details>
+      </section>
+
+      <section class="sir2-section">
+        <div class="sir2-section-head">
+          <div class="sir2-section-heading"><span class="sir2-section-icon" aria-hidden="true">◉</span><h4>角色 / 会话基底</h4></div>
+          <span class="sir2-badge">仅「基底优先」模式使用</span>
+        </div>
+        <div class="sir2-hint">让同一个角色或当前聊天的大多数图片直接沿用同一个模型：画风更稳，也省掉一次 Router 调用。只有上面选了「基底优先，异常再智能选」时才生效；直接沿用后仍会用 Rewriter 改写提示词。</div>
+        <div class="sir2-grid">
           <label class="sir2-field">
-            <span class="sir2-field-label">未命中规则时 <span class="sir2-field-hint">默认处理</span></span>
-            <select data-global="unmatched">
-              <option value="skip"${cfg.unmatched === 'fallback' ? '' : ' selected'}>跳过（禁用该图按钮）</option>
-              <option value="fallback"${cfg.unmatched === 'fallback' ? ' selected' : ''}>使用默认规则改写并按路由生图</option>
-            </select>
+            <span class="sir2-field-label">角色卡默认基底 <span class="sir2-field-hint">${character ? escapeHtml(character.name || '当前角色') : '当前没有可绑定的角色卡'}</span></span>
+            <select data-binding="character-base"${character ? '' : ' disabled'}>${character ? characterBaseOptions(cfg, characterBinding.baseRuleId) : '<option value="">当前没有可绑定的角色卡</option>'}</select>
           </label>
           <label class="sir2-field">
-            <span class="sir2-field-label">默认规则 <span class="sir2-field-hint">未命中时忽略关键词与启停状态，按它的目标档案和改写规则执行</span></span>
-            <select data-global="defaultRuleId">${defaultRuleOptions(cfg)}</select>
+            <span class="sir2-field-label">当前会话基底 <span class="sir2-field-hint">优先于角色卡；只影响当前聊天</span></span>
+            <select data-binding="chat-base">${chatBaseOptions(cfg, chatBinding)}</select>
           </label>
-          ${cfg.unmatched === 'fallback' && !hasValidDefaultRule(cfg)
-              ? '<div class="sir2-hint sir2-field-full">⚠ 已选择「使用默认规则」，但当前规则集中没有有效的默认规则（需填写目标档案和生图提示词规则）；请在上方选择，否则未命中的图仍会被跳过。</div>'
-              : ''}
+          <div class="sir2-hint sir2-field-full" id="sir2-base-status">${escapeHtml(baseInfo.text)}</div>
         </div>
       </section>
 
@@ -321,7 +589,7 @@ function buildPaneHtml(ctx) {
           <div class="sir2-section-heading"><span class="sir2-section-icon" aria-hidden="true">⇄</span><h4>链接规则<span class="sir2-count">${sortedRules.length}</span></h4></div>
           <button type="button" class="sir2-btn sir2-btn-primary" id="sir2-add-rule">＋ 新增规则</button>
         </div>
-        <div class="sir2-hint">规则集可新建、切换、导入 / 导出（JSON）；每个规则集内保存一组链接规则。关键词/正则只匹配上方“匹配字段”，按优先级从高到低取第一条命中的启用规则；提示词规则会原样作为 LLM 的 system prompt。</div>
+        <div class="sir2-hint">每条规则 = 什么时候选它（匹配条件 / 硬覆盖）+ 它擅长什么（能力卡片）+ 怎么把 imgthink 写成提示词（提示词规则）。命中和硬覆盖都按优先级从高到低、同分按列表顺序取第一条；规则集可新建、切换、导入 / 导出。</div>
         <div class="sir2-ruleset-bar">
           <label class="sir2-ruleset-pick">
             <span class="sir2-ruleset-label">规则集</span>
@@ -343,7 +611,7 @@ function buildPaneHtml(ctx) {
         <div class="sir2-section-head">
           <div class="sir2-section-heading"><span class="sir2-section-icon" aria-hidden="true">⚗</span><h4>规则测试器<span class="sir2-badge">只调用 LLM，不生图</span></h4></div>
         </div>
-        <div class="sir2-hint">粘贴一段 &lt;imgthink&gt;…&lt;/imgthink&gt;：先显示命中规则，再按该规则让 LLM 试生成提示词。不会触发 ComfyUI。</div>
+        <div class="sir2-hint">粘贴一段 imgthink 文本：按当前选模型方式与基底真实走一遍路由（需要时调用 Router），再试生成提示词；会显示解析字段、选中规则、原因、耗时与降级信息。不生成图片。</div>
         <textarea id="sir2-tester-input" class="sir2-mono" rows="6" placeholder="粘贴 imgthink 文本…"></textarea>
         <div class="sir2-test-actions">
           <button type="button" class="sir2-btn sir2-btn-primary" id="sir2-test-btn">匹配并试生成提示词</button>
@@ -380,19 +648,41 @@ function setGlobalField(target) {
     else if (key === 'llm.profile') cfg.llm.profile = String(val || '默认');
     else if (key === 'llm.maxTokens') cfg.llm.maxTokens = Math.max(128, Math.min(32768, parseInt(val, 10) || 4096));
     else if (key === 'llm.timeoutMsSec') cfg.llm.timeoutMs = Math.max(5000, Math.min(600000, (parseInt(val, 10) || 120) * 1000));
-    else if (key === 'unmatched') {
-        cfg.unmatched = val === 'fallback' ? 'fallback' : 'skip';
+    else if (key === 'routerLlm.profile') cfg.routerLlm.profile = String(val || '默认');
+    else if (key === 'routerLlm.maxTokens') cfg.routerLlm.maxTokens = Math.max(32, Math.min(512, parseInt(val, 10) || 96));
+    else if (key === 'routerLlm.timeoutMsSec') cfg.routerLlm.timeoutMs = Math.max(1000, Math.min(15000, (parseFloat(val) || 4) * 1000));
+    else if (key === 'routerLlm.temperature') cfg.routerLlm.temperature = Math.max(0, Math.min(1, Number.isFinite(Number(val)) ? Number(val) : 0));
+    else if (key === 'routingMode') {
+        cfg.routingMode = ['rule', 'llm', 'hybrid', 'llm_full'].includes(val) ? val : 'rule';
         persist(ctx, cfg);
         renderPane();
         return;
     }
-    else if (key === 'defaultRuleId') {
-        cfg.defaultRuleId = String(val || '').trim();
+    else if (key === 'fallbackRuleId') {
+        cfg.fallbackRuleId = String(val || '').trim();
+        cfg.defaultRuleId = cfg.fallbackRuleId;
+        cfg.unmatched = cfg.fallbackRuleId ? 'fallback' : 'skip';
         persist(ctx, cfg);
         renderPane();
         return;
     }
     persist(ctx, cfg);
+}
+
+function updateConditionField(condition, field, rawValue) {
+    const next = normalizeCondition(condition || {});
+    if (field === 'allOf') next.allOf = parseAllOfText(rawValue);
+    else if (field === 'fields' || field === 'anyOf' || field === 'exclude' || field === 'fieldsNonEmpty') {
+        next[field] = parseLineList(rawValue);
+    }
+    return next;
+}
+
+function setGuardField(rule, guardKey, whenField, rawValue) {
+    const guard = rule[guardKey] || null;
+    const when = updateConditionField(guard?.when, whenField, rawValue);
+    if (conditionHasCriteria(when)) rule[guardKey] = { when, reason: guard?.reason || '' };
+    else rule[guardKey] = guard?.reason ? { when, reason: guard.reason } : null;
 }
 
 function setRuleField(target) {
@@ -411,7 +701,54 @@ function setRuleField(target) {
     else if (key === 'name') rule.name = String(target.value);
     else if (key === 'targetProfile') rule.targetProfile = String(target.value || '').trim();
     else if (key === 'promptRule') rule.promptRule = String(target.value);
+    else if (key === 'capabilityCard') rule.capabilityCard = String(target.value || '').trim();
+    else if (key === 'override.reason') {
+        const reason = String(target.value || '');
+        if (rule.override) rule.override.reason = reason;
+        else if (reason.trim()) rule.override = { when: normalizeCondition({}), reason };
+    } else if (key === 'baseReject.reason') {
+        const reason = String(target.value || '');
+        if (rule.baseReject) rule.baseReject.reason = reason;
+        else if (reason.trim()) rule.baseReject = { when: normalizeCondition({}), reason };
+    } else if (key.startsWith('match.')) {
+        rule.keywords = [];
+        rule.regex = [];
+        rule.match = updateConditionField(rule.match, key.slice('match.'.length), target.value);
+    } else if (key.startsWith('override.when.')) {
+        setGuardField(rule, 'override', key.slice('override.when.'.length), target.value);
+    } else if (key.startsWith('baseReject.when.')) {
+        setGuardField(rule, 'baseReject', key.slice('baseReject.when.'.length), target.value);
+    }
     persist(ctx, cfg);
+}
+
+async function setBindingField(target) {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const kind = target.dataset.binding;
+    if (kind === 'character-base') {
+        const character = currentCharacter(ctx);
+        if (!character) {
+            toast('warning', '当前没有可绑定的角色卡');
+            return;
+        }
+        writeCharacterBinding(character, String(target.value || '').trim());
+        const saved = await persistCharacterBinding(ctx, ctx.characterId);
+        if (saved) toast('success', target.value ? '已保存角色卡默认基底' : '已清除角色卡默认基底');
+        else toast('error', '保存角色卡默认基底失败，请查看控制台日志');
+        renderPane();
+        return;
+    }
+    if (kind === 'chat-base') {
+        const raw = String(target.value || 'inherit');
+        if (raw === 'inherit') writeChatBinding(ctx, { baseMode: 'inherit' });
+        else if (raw === 'none') writeChatBinding(ctx, { baseMode: 'none' });
+        else if (raw.startsWith('rule:')) writeChatBinding(ctx, { baseMode: 'rule', baseRuleId: raw.slice('rule:'.length) });
+        const saved = persistChatBinding(ctx);
+        if (saved) toast('success', '已保存当前会话的基底设置');
+        else toast('error', '保存当前会话基底失败：未找到可用的聊天 metadata 保存接口');
+        renderPane();
+    }
 }
 
 function renderPane() {
@@ -445,6 +782,8 @@ function addRule() {
         priority: 100,
         keywords: [],
         regex: [],
+        capabilityCard: '',
+        match: {},
         targetProfile: '',
         promptRule: '',
     }, cfg.rules.length);
@@ -518,6 +857,8 @@ function addRuleSet() {
         priority: 100,
         keywords: [],
         regex: [],
+        capabilityCard: '',
+        match: {},
         targetProfile: '',
         promptRule: '',
     }, 0);
@@ -615,16 +956,22 @@ function clearLogs() {
     refreshLogs();
 }
 
-function hostAutoClickOff() {
+function toggleHostAutoClick() {
     const ctx = getCtx();
     const st = getStSettings(ctx);
     if (!st) return;
-    st.autoLLMImageGen = 'false';
-    st.zidongdianji = 'false';
-    st.zidongdianji2 = 'false';
+    const autoOn = st.autoLLMImageGen === true || st.autoLLMImageGen === 'true';
+    const clickOn = st.zidongdianji === true || st.zidongdianji === 'true'
+        || st.zidongdianji2 === true || st.zidongdianji2 === 'true';
+    const next = autoOn || clickOn ? 'false' : 'true';
+    st.autoLLMImageGen = next;
+    st.zidongdianji = next;
+    st.zidongdianji2 = next;
     try { ctx.saveSettingsDebounced?.(); } catch { /* ignore */ }
     renderPane();
-    try { globalThis.toastr?.success?.('已关闭宿主自动 LLM 生图与自动点击'); } catch { /* ignore */ }
+    try {
+        globalThis.toastr?.success?.(next === 'true' ? '已开启宿主自动 LLM 生图与自动点击' : '已关闭宿主自动 LLM 生图与自动点击');
+    } catch { /* ignore */ }
 }
 
 async function runTester() {
@@ -643,24 +990,40 @@ async function runTester() {
     const btn = paneRef.querySelector('#sir2-test-btn');
     if (btn) { btn.disabled = true; btn.textContent = '调用 LLM 中…'; }
     resultEl.dataset.hasResult = '1';
-    resultEl.innerHTML = '<div class="sir2-test-info">正在匹配规则并调用 LLM 试生成提示词，请稍候…</div>';
+    resultEl.innerHTML = '<div class="sir2-test-info">正在执行路由判定并调用 LLM 试生成提示词，请稍候…</div>';
     try {
         const result = await testImgthinkWithLlm({ imgthink, ctxOverride: ctx });
+        const decision = result.decision || null;
+        const stageText = decision ? (STAGE_LABEL[decision.stage] || decision.stage || '') : '';
+        const parsedHtml = result.parsed?.fields
+            ? `<details class="sir2-test-fields"><summary>解析后的全字段（${Object.keys(result.parsed.fields).length}）</summary><pre class="sir2-mono">${escapeHtml(JSON.stringify(result.parsed.fields, null, 2))}</pre></details>`
+            : '';
+        const decisionHtml = decision
+            ? `<div class="sir2-hint sir2-test-field-hint">路由判定：<b>${escapeHtml(stageText)}</b>${decision.reasonCode ? `（${escapeHtml(decision.reasonCode)}）` : ''} ${escapeHtml(decision.reason || '')}${decision.router?.attempted ? `；Router ${decision.router.ok ? `成功，${escapeHtml(decision.router.latencyMs)} ms${decision.router.cached ? '，命中缓存' : ''}` : `失败：${escapeHtml(decision.router.errorCode || 'unknown')}`}` : '；Router 未调用'}</div>`
+            : '';
         if (!result.ok) {
             resultEl.innerHTML = `<div class="sir2-test-error">${escapeHtml(result.error || '测试失败')}</div>`
+                + decisionHtml + parsedHtml
                 + (result.style ? `<div class="sir2-hint">提取到的风格字段：${escapeHtml(result.style.text || '（空）')}</div>` : '');
             return;
         }
         const rule = result.rule;
+        const evidenceText = Array.isArray(decision?.evidence) && decision.evidence.length
+            ? decision.evidence.map((e) => `${e.field || '?'}=${e.term || ''}${e.kind ? ` (${e.kind})` : ''}${e.negated ? ' [排除命中]' : ''}`).join('；')
+            : '无';
         resultEl.innerHTML = `
           <div class="sir2-test-card">
             <div class="sir2-test-meta">
               <span class="sir2-chip sir2-chip-accent">命中规则：<b>${escapeHtml(rule.name || rule.id)}</b></span>
-              <span class="sir2-chip">${escapeHtml(result.matchedBy)}「${escapeHtml(result.token)}」</span>
+              <span class="sir2-chip">阶段：${escapeHtml(stageText)}</span>
+              <span class="sir2-chip">${escapeHtml(result.matchedBy)}${result.token ? `「${escapeHtml(result.token)}」` : ''}</span>
               <span class="sir2-chip">目标档案：<b>${escapeHtml(rule.targetProfile)}</b></span>
               <span class="sir2-chip">耗时：${escapeHtml(result.elapsedMs)} ms</span>
               ${result.finishReason ? `<span class="sir2-chip">finish_reason：${escapeHtml(result.finishReason)}</span>` : ''}
             </div>
+            ${decisionHtml}
+            <div class="sir2-hint sir2-test-field-hint">判定证据：${escapeHtml(evidenceText)}</div>
+            ${parsedHtml}
             <div class="sir2-hint sir2-test-field-hint">风格字段：${escapeHtml(result.style.text || '')}</div>
             <div class="sir2-field-label">生成的提示词（只读预览）</div>
             <textarea readonly class="sir2-test-output sir2-mono" rows="6">${escapeHtml(result.prompt || '')}</textarea>
@@ -743,6 +1106,8 @@ function bindPaneEvents(pane) {
         const target = event.target;
         if (!(target instanceof Element)) return;
         if (target.id === 'sir2-ruleset-name') renameRuleSet(target.value);
+        else if (target.dataset?.binding) return;
+        else if (target.tagName === 'SELECT' || target.type === 'radio') return;
         else if (target.dataset?.global) setGlobalField(target);
         else if (target.dataset?.ruleField) setRuleField(target);
     });
@@ -754,8 +1119,21 @@ function bindPaneEvents(pane) {
             const file = target.files && target.files[0];
             importRuleSetFile(file).finally(() => { target.value = ''; });
         }
+        else if (target.dataset?.binding) {
+            Promise.resolve(setBindingField(target)).catch((error) => console.warn('[st-image-router] 保存基底设置异常：', error));
+        }
         else if (target.dataset?.global) setGlobalField(target);
-        else if (target.dataset?.ruleField) setRuleField(target);
+        else if (target.dataset?.ruleField) {
+            setRuleField(target);
+            const ctx = getCtx();
+            const card = target.closest?.('.sir2-rule');
+            if (ctx && card) {
+                const cfg = getSettings(ctx);
+                const rule = findRule(cfg, card.dataset.ruleId);
+                const errors = rule ? ruleRegexErrors(rule) : [];
+                if (errors.length) toast('warning', `无效正则（${errors[0].scope}）：${errors[0].term} — ${errors[0].error}`);
+            }
+        }
     });
     pane.addEventListener('click', (event) => {
         const target = event.target;
@@ -770,7 +1148,7 @@ function bindPaneEvents(pane) {
         }
         if (target.closest('#sir2-ruleset-export')) { event.preventDefault(); exportRuleSet(); return; }
         if (target.closest('#sir2-clear-logs')) { event.preventDefault(); clearLogs(); return; }
-        if (target.closest('#sir2-host-off')) { event.preventDefault(); hostAutoClickOff(); return; }
+        if (target.closest('#sir2-host-off')) { event.preventDefault(); toggleHostAutoClick(); return; }
         if (target.closest('#sir2-test-btn')) { event.preventDefault(); runTester(); return; }
         const card = target.closest('.sir2-rule');
         if (!card) return;
@@ -811,6 +1189,13 @@ export const __test__ = {
     renderPane,
     profileOptions,
     ruleSetOptions,
+    buildPaneHtml,
+    ruleHtml,
+    expandedRuleIds,
+    setGlobalField,
+    setRuleField,
+    setBindingField,
+    toggleHostAutoClick,
     NAV_TAB_ID,
     PANE_ID,
 };

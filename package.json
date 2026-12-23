@@ -9,6 +9,6 @@
     "patch-host": "node patch-chatu8-host.mjs --apply",
     "restore-host": "node patch-chatu8-host.mjs --restore",
     "host-status": "node patch-chatu8-host.mjs --status",
-    "test": "node --test tests/adapter.test.mjs tests/interceptor-adapter.test.mjs tests/workflow.test.mjs tests/host-patch.test.mjs"
+    "test": "node --test tests/adapter.test.mjs tests/router.test.mjs tests/engine-routing.test.mjs tests/ui-render.test.mjs tests/interceptor-adapter.test.mjs tests/workflow.test.mjs tests/host-patch.test.mjs"
   }
 }
