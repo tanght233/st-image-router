@@ -9,12 +9,17 @@
  * model) even when the request actually ran on the target profile's model
  * (e.g. anima-base-v1.0.safetensors).
  *
- * This patch inserts a small block into buildGenParams() that looks up the
- * target-profile model registered by st-image-router (keyed by the final
- * prompt in globalThis.__SIR_MODEL_BY_PROMPT__) and writes it onto
- * genParams.model for ComfyUI records. It is idempotent, keeps a backup of
- * the original file under `.sir-patch-backup/`, and can be restored at any
- * time.
+ * This patch inserts a small block into buildGenParams() BEFORE its return
+ * statement. The block looks up the target-profile model registered by
+ * st-image-router (keyed by the final prompt in
+ * globalThis.__SIR_MODEL_BY_PROMPT__) and writes it onto genParams.model for
+ * ComfyUI records. It is idempotent, keeps a backup of the original file
+ * under `.sir-patch-backup/`, and can be restored at any time.
+ *
+ * History: V1 inserted the block AFTER the return statement, so it was dead
+ * code and the panel kept showing the host's top-level MODEL_NAME. V2 inserts
+ * it before the return and --apply automatically migrates a V1-patched file
+ * (using its backup as the clean base).
  *
  * Usage (run after installing/updating st-image-router or st-chatu8):
  *   node patch-chatu8-host.mjs            # same as --apply
@@ -34,7 +39,9 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_HOST_DIR = path.resolve(SCRIPT_DIR, '..', 'st-chatu8');
-export const MARKER = 'SIR_GENPARAMS_MODEL_FIX';
+export const MARKER = 'SIR_GENPARAMS_MODEL_FIX_V2';
+export const LEGACY_MARKER = 'SIR_GENPARAMS_MODEL_FIX';
+const LEGACY_MARKER_LINE = 'SIR_GENPARAMS_MODEL_FIX: report';
 export const ANCHOR = 'return Object.keys(result).length > 0 ? result : null;';
 export const BACKUP_DIR_NAME = '.sir-patch-backup';
 
@@ -105,14 +112,22 @@ export function getHostPatchStatus(hostDir = DEFAULT_HOST_DIR) {
     const targets = getPatchTargets(hostDir);
     return targets.map((filePath) => {
         const text = readText(filePath);
+        const installed = text.includes(MARKER);
+        const legacyBroken = isLegacyPatched(text);
         return {
             file: filePath,
             relative: path.relative(hostDir, filePath),
-            patched: text.includes(MARKER),
+            patched: installed,
+            legacyBroken,
             backup: fs.existsSync(backupPath(hostDir, filePath)),
             anchorCount: text.split(ANCHOR).length - 1,
         };
     });
+}
+
+/** True when the V1 (dead-code, after-return) snippet is present. */
+function isLegacyPatched(text) {
+    return text.includes(LEGACY_MARKER_LINE) && !text.includes(MARKER);
 }
 
 /** Apply the genParams.model patch idempotently. Returns per-target results. */
@@ -125,21 +140,45 @@ export function applyHostPatch(hostDir = DEFAULT_HOST_DIR) {
             results.push({ file: relative, status: 'skipped', reason: 'already-patched' });
             continue;
         }
-        const count = text.split(ANCHOR).length - 1;
+        const backup = backupPath(hostDir, filePath);
+        let baseText = text;
+        let migrated = false;
+        if (isLegacyPatched(text)) {
+            // V1 was inserted after the return statement (unreachable). Recover
+            // the clean original from the backup instead of stacking snippets.
+            if (!fs.existsSync(backup)) {
+                throw new Error(`legacy broken patch found in ${relative} but backup is missing: ${backup}`);
+            }
+            const backupText = readText(backup);
+            if (backupText.includes(LEGACY_MARKER_LINE) || backupText.includes(MARKER)) {
+                throw new Error(`backup for ${relative} is not a clean unpatched file: ${backup}`);
+            }
+            baseText = backupText;
+            migrated = true;
+        }
+        const count = baseText.split(ANCHOR).length - 1;
         if (count !== 1) {
             throw new Error(`anchor found ${count} times in ${relative} (expected exactly 1); st-chatu8 version may have changed`);
         }
-        const backup = backupPath(hostDir, filePath);
         fs.mkdirSync(path.dirname(backup), { recursive: true });
         // Always refresh the backup from the current unpatched file, so a
         // restored backup reflects the latest installed st-chatu8 version.
-        fs.writeFileSync(backup, text, 'utf8');
-        const patched = text.replace(ANCHOR, `${ANCHOR}\n${SNIPPET}`);
-        if (!patched.includes(MARKER) || patched.split(ANCHOR).length - 1 !== 1) {
+        fs.writeFileSync(backup, baseText, 'utf8');
+        const patched = baseText.replace(ANCHOR, `${SNIPPET}\n  ${ANCHOR}`);
+        if (
+            !patched.includes(MARKER)
+            || patched.split(ANCHOR).length - 1 !== 1
+            || patched.indexOf(MARKER) > patched.indexOf(ANCHOR)
+        ) {
             throw new Error(`patch verification failed for ${relative}`);
         }
         fs.writeFileSync(filePath, patched, 'utf8');
-        results.push({ file: relative, status: 'patched', backup: path.relative(hostDir, backup) });
+        results.push({
+            file: relative,
+            status: 'patched',
+            backup: path.relative(hostDir, backup),
+            ...(migrated ? { migratedFromLegacy: true } : {}),
+        });
     }
     return results;
 }
@@ -166,7 +205,7 @@ export function restoreHostPatch(hostDir = DEFAULT_HOST_DIR) {
         }
         seen.add(path.basename(backup));
         const current = readText(filePath);
-        if (!current.includes(MARKER)) {
+        if (!current.includes(MARKER) && !isLegacyPatched(current)) {
             results.push({ file: relative, status: 'skipped', reason: 'not-patched' });
             continue;
         }

@@ -3,8 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import {
     ANCHOR,
+    LEGACY_MARKER,
     MARKER,
     applyHostPatch,
     restoreHostPatch,
@@ -43,6 +45,10 @@ test('applyHostPatch patches manifest js and index.js once, keeps backups and is
             assert.ok(text.includes(ANCHOR));
             assert.ok(text.includes('__SIR_MODEL_BY_PROMPT__'));
             assert.ok(text.includes('result.model = __sirBestModel'));
+            // V2 must inject the lookup BEFORE the return statement. V1 put it
+            // after the return, which made it unreachable dead code.
+            assert.ok(text.indexOf(MARKER) < text.indexOf(ANCHOR), 'snippet must precede the return');
+            assert.ok(!text.includes(LEGACY_MARKER + ': report'));
         }
         const status = getHostPatchStatus(dir);
         assert.ok(status.every((s) => s.patched && s.backup && s.anchorCount === 1));
@@ -114,6 +120,100 @@ test('applyHostPatch fails loudly when anchor is missing or duplicated', () => {
         assert.throws(() => applyHostPatch(dir), /anchor found 0 times/);
         fs.writeFileSync(path.join(dir, 'index.js'), `${ANCHOR}\n${ANCHOR}\n`, 'utf8');
         assert.throws(() => applyHostPatch(dir), /anchor found 2 times/);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+function makeRuntimeHost() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sir-host-runtime-'));
+    const body = [
+        'function buildGenParams(backend, fields = {}) {',
+        '  const result = {};',
+        '  if (backend) {',
+        '    result.backend = backend;',
+        '  }',
+        '  for (const [key, value] of Object.entries(fields)) {',
+        '    if (value === null || value === void 0) continue;',
+        '    if (typeof value === "string" && value.trim() === "") continue;',
+        '    if (value === false) continue;',
+        '    result[key] = value;',
+        '  }',
+        `  ${ANCHOR}`,
+        '}',
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(dir, 'index.js'), body, 'utf8');
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ js: 'index.js' }), 'utf8');
+    return { dir, body };
+}
+
+function loadBuildGenParams(fileText, modelMap) {
+    const sandbox = { console };
+    sandbox.globalThis = sandbox;
+    sandbox.__SIR_MODEL_BY_PROMPT__ = modelMap;
+    vm.runInNewContext(`${fileText}\n;globalThis.__buildGenParams = buildGenParams;`, sandbox);
+    return sandbox.__buildGenParams;
+}
+
+test('patched buildGenParams actually reports the routed model at runtime (not dead code)', () => {
+    const { dir } = makeRuntimeHost();
+    try {
+        applyHostPatch(dir);
+        const patchedText = fs.readFileSync(path.join(dir, 'index.js'), 'utf8');
+        const qwenModel = 'Qwen\\qwen_image_2.1_int8_convrot.safetensors';
+        const finalPrompt = 'A 1940s film still in cold high-contrast tones, eye-level 50mm close-up.';
+        const buildGenParams = loadBuildGenParams(patchedText, { [finalPrompt]: qwenModel });
+
+        const result = buildGenParams('ComfyUI', {
+            model: 'darkBeastINT8Convrot2_krea211INT8Convrot.safetensors',
+            resolvedPrompt: `  A 1940s film still in cold high-contrast tones,\n eye-level 50mm close-up.  `,
+            negativePrompt: 'bad anatomy',
+            width: 1024,
+        });
+        assert.equal(result.model, qwenModel);
+        assert.equal(result.resolvedPrompt, '  A 1940s film still in cold high-contrast tones,\n eye-level 50mm close-up.  ');
+        assert.equal(result.backend, 'ComfyUI');
+
+        // Unregistered prompt / other backend keep the host's value.
+        const untouched = buildGenParams('ComfyUI', { model: 'host.safetensors', resolvedPrompt: 'some other prompt' });
+        assert.equal(untouched.model, 'host.safetensors');
+        const otherBackend = buildGenParams('NovelAI', { model: 'host.safetensors', resolvedPrompt: finalPrompt });
+        assert.equal(otherBackend.model, 'host.safetensors');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('applyHostPatch migrates a legacy V1 (after-return) patch using its backup', () => {
+    const { dir, body } = makeRuntimeHost();
+    try {
+        // Simulate the old broken state: snippet placed after the return, backup kept.
+        const legacy = body.replace(
+            ANCHOR,
+            `${ANCHOR}\n  /* ${LEGACY_MARKER}: report the model actually routed by st-image-router */\n  try { result.model = "legacy"; } catch (e) {}`,
+        );
+        fs.writeFileSync(path.join(dir, 'index.js'), legacy, 'utf8');
+        const backupDir = path.join(dir, '.sir-patch-backup');
+        fs.mkdirSync(backupDir, { recursive: true });
+        fs.writeFileSync(path.join(backupDir, 'index.js.orig'), body, 'utf8');
+
+        const before = getHostPatchStatus(dir);
+        assert.equal(before[0].patched, false);
+        assert.equal(before[0].legacyBroken, true);
+
+        const results = applyHostPatch(dir);
+        assert.equal(results[0].status, 'patched');
+        assert.equal(results[0].migratedFromLegacy, true);
+
+        const text = fs.readFileSync(path.join(dir, 'index.js'), 'utf8');
+        assert.ok(text.includes(MARKER));
+        assert.ok(!text.includes(LEGACY_MARKER + ': report'));
+        assert.ok(text.indexOf(MARKER) < text.indexOf(ANCHOR));
+        assert.equal(fs.readFileSync(path.join(backupDir, 'index.js.orig'), 'utf8'), body);
+
+        const buildGenParams = loadBuildGenParams(text, { 'the final prompt': 'routed.safetensors' });
+        const out = buildGenParams('ComfyUI', { model: 'top-level.safetensors', resolvedPrompt: 'the final prompt' });
+        assert.equal(out.model, 'routed.safetensors');
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
