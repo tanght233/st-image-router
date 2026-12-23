@@ -714,79 +714,162 @@ function findBlockForNativeButton(blocks, nativeBtn, position) {
     return blocks[position] || null;
 }
 
-function routeRegenTitle(block) {
+const ROUTE_REGEN_SPECS = [
+    { kind: 'route', label: '路由生图' },
+    { kind: 'rewrite', label: '重新改写' },
+];
+const FALLBACK_NATIVE_BG = { r: 154, g: 108, b: 246 };
+
+function routeRegenTitle(block, kind) {
+    if (kind === 'rewrite') {
+        return '重新调用 LLM 改写该块的 imgthink 提示词，再按规则路由到目标模型生图（会消耗 LLM 调用）';
+    }
     return block.hasPlaceholder
         ? '尚未改写：点击后先按规则调用 LLM 改写，再路由到目标模型生图'
         : '复用已改写的最终提示词，按规则路由到目标模型生图（不调用 LLM；旧提示词不适用当前规则时才会重新改写）';
 }
 
+function ensureRouteRegenStyles() {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    try {
+        if (typeof document.getElementById === 'function' && document.getElementById('sir-route-regen-style')) return;
+        const style = document.createElement('style');
+        style.id = 'sir-route-regen-style';
+        style.textContent = `button.${ROUTE_REGEN_CLASS}::after{content:attr(data-label);}`;
+        const parent = document.head || document.documentElement || document.body;
+        if (parent && typeof parent.appendChild === 'function') parent.appendChild(style);
+    } catch { /* ignore */ }
+}
+
+function parseCssRgb(color) {
+    const m = String(color || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return null;
+    if (m[4] !== undefined && Number(m[4]) === 0) return null;
+    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]) };
+}
+
+/** Invert one RGB channel in every rgb()/rgba() color found in a CSS value (gradients included). */
+function invertCssChannel(value, channel) {
+    return String(value || '').replace(
+        /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(\s*,\s*[\d.]+%?\s*)?\)/gi,
+        (match, r, g, b, alpha) => {
+            const vals = [Number(r), Number(g), Number(b)];
+            const idx = channel === 'g' ? 1 : 0;
+            vals[idx] = 255 - vals[idx];
+            const a = alpha ? alpha.replace(/^\s*,\s*/, '').trim() : '';
+            return a
+                ? `rgba(${vals[0]}, ${vals[1]}, ${vals[2]}, ${a})`
+                : `rgb(${vals[0]}, ${vals[1]}, ${vals[2]})`;
+        },
+    );
+}
+
 /**
- * Make the companion button readable in every theme. Prefer the native
- * st-chatu8 image button's computed colors (so it matches that purple pill);
- * when computed styles are unavailable or transparent, fall back to a solid
- * high-contrast palette instead of the browser's unstyled white-on-white.
+ * Clone the native st-chatu8 "生成图片" button look (padding, radius, font,
+ * border, shadow, size) and change ONLY the background color channel + label:
+ *   route   (2nd button): native RGB with R inverted
+ *   rewrite (3rd button): native RGB with G inverted
  */
-function styleRouteRegenButton(nativeBtn, btn) {
+function styleCompanionButton(nativeBtn, btn, kind) {
     if (!btn || !btn.style) return;
-    btn.style.marginLeft = '6px';
-    btn.style.padding = '4px 10px';
-    btn.style.borderRadius = '8px';
-    btn.style.border = '1px solid rgba(255, 255, 255, 0.38)';
-    btn.style.backgroundColor = '#6d4bd8';
+    const channel = kind === 'rewrite' ? 'g' : 'r';
+    const fb = { ...FALLBACK_NATIVE_BG };
+    if (channel === 'g') fb.g = 255 - fb.g;
+    else fb.r = 255 - fb.r;
+    btn.style.margin = '0 5px';
+    btn.style.padding = '8px 12px';
+    btn.style.borderRadius = '4px';
+    btn.style.border = 'none';
+    btn.style.backgroundColor = `rgb(${fb.r}, ${fb.g}, ${fb.b})`;
     btn.style.backgroundImage = 'none';
     btn.style.color = '#ffffff';
-    btn.style.fontSize = 'inherit';
-    btn.style.fontWeight = '600';
-    btn.style.lineHeight = '1.4';
+    btn.style.fontSize = '14px';
+    btn.style.fontWeight = 'inherit';
+    btn.style.fontFamily = 'inherit';
+    btn.style.lineHeight = 'inherit';
     btn.style.cursor = 'pointer';
+    btn.style.display = 'inline-flex';
+    btn.style.alignItems = 'center';
+    btn.style.justifyContent = 'center';
     btn.style.whiteSpace = 'nowrap';
-    btn.style.opacity = '1';
     btn.style.verticalAlign = 'middle';
+    btn.style.boxSizing = 'border-box';
+    btn.style.opacity = '1';
     try {
         if (typeof getComputedStyle !== 'function' || !nativeBtn) return;
         const cs = getComputedStyle(nativeBtn);
         if (!cs) return;
-        const bg = String(cs.backgroundColor || '');
-        const hasBg = Boolean(bg) && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)';
-        const hasBgImage = cs.backgroundImage && cs.backgroundImage !== 'none';
-        if (hasBg) btn.style.backgroundColor = bg;
-        if (hasBgImage) btn.style.backgroundImage = cs.backgroundImage;
-        if ((hasBg || hasBgImage) && cs.color) {
-            btn.style.color = cs.color;
-            btn.style.border = '1px solid rgba(255, 255, 255, 0.45)';
+        for (const prop of [
+            'fontSize', 'fontWeight', 'fontFamily', 'lineHeight', 'letterSpacing', 'textTransform', 'textShadow',
+            'display', 'alignItems', 'justifyContent', 'height', 'minHeight', 'boxSizing', 'transition', 'whiteSpace',
+        ]) {
+            if (cs[prop]) btn.style[prop] = cs[prop];
         }
-        if (cs.borderRadius) btn.style.borderRadius = cs.borderRadius;
-        if (cs.fontSize) btn.style.fontSize = cs.fontSize;
-        if (cs.fontWeight) btn.style.fontWeight = cs.fontWeight;
-        if (cs.fontFamily) btn.style.fontFamily = cs.fontFamily;
-        if (cs.paddingTop && cs.paddingRight) {
-            btn.style.padding = `${cs.paddingTop} ${cs.paddingRight}`;
+        if (cs.paddingTop && cs.paddingRight && cs.paddingBottom && cs.paddingLeft) {
+            btn.style.padding = `${cs.paddingTop} ${cs.paddingRight} ${cs.paddingBottom} ${cs.paddingLeft}`;
         }
-        btn.style.boxShadow = 'inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 1px 4px rgba(0, 0, 0, 0.28)';
+        if (cs.borderTopLeftRadius) btn.style.borderRadius = cs.borderTopLeftRadius;
+        if (cs.borderStyle && cs.borderStyle !== 'none' && cs.borderWidth) {
+            btn.style.border = `${cs.borderWidth} ${cs.borderStyle} ${cs.borderColor}`;
+        } else {
+            btn.style.border = 'none';
+        }
+        if (cs.margin) btn.style.margin = cs.margin;
+        if (cs.boxShadow && cs.boxShadow !== 'none') btn.style.boxShadow = cs.boxShadow;
+        if (cs.color) btn.style.color = cs.color;
+        btn.style.cursor = cs.cursor && cs.cursor !== 'default' ? cs.cursor : 'pointer';
+        // Background color: recolor native gradient (if any) or solid background.
+        const bgImg = String(cs.backgroundImage || '');
+        if (bgImg && bgImg !== 'none' && /rgb/i.test(bgImg)) {
+            btn.style.backgroundImage = invertCssChannel(bgImg, channel);
+            btn.style.backgroundColor = 'transparent';
+        } else {
+            const solid = parseCssRgb(cs.backgroundColor);
+            if (solid) {
+                const vals = [solid.r, solid.g, solid.b];
+                const idx = channel === 'g' ? 1 : 0;
+                vals[idx] = 255 - vals[idx];
+                btn.style.backgroundColor = `rgb(${vals[0]}, ${vals[1]}, ${vals[2]})`;
+                btn.style.backgroundImage = 'none';
+            }
+        }
     } catch { /* keep fallback palette */ }
 }
 
 /**
- * Add a "路由生图" companion button right after every native st-chatu8 image
- * button. Processed blocks reuse their stored final prompt (no extra LLM
- * call); pending/invalid blocks fall back to the normal LLM rewrite flow.
+ * Host structure for a pending image block is:
+ *   <button class="image-tag-button">生成图片</button><span class="st-chatu8-image-span"></span>
+ * st-chatu8 finds the associated button via span.previousElementSibling when
+ * the image arrives. NEVER insert our buttons between those two nodes, or
+ * generated images lose click-preview / long-press editing. Our companions go
+ * AFTER the span (or after the button if no span exists yet). Their visible
+ * label is drawn with ::after from data-label, so they add no text to the
+ * message DOM that st-chatu8 hashes as logical text.
+ */
+function resolveRouteAnchor(nativeBtn) {
+    const next = nativeBtn?.nextElementSibling;
+    if (next && next.classList?.contains('st-chatu8-image-span')) return next;
+    return nativeBtn;
+}
+
+/**
+ * Add two companion buttons after every native st-chatu8 image button group:
+ *   route   (R channel inverted)  -> reuse stored final prompt / route
+ *   rewrite (G channel inverted)  -> always re-run LLM rewrite, then route
  */
 export function syncRouteRegenButtons(ctxOverride = null) {
     if (typeof document === 'undefined') return 0;
     const ctx = ctxOverride || getCtx();
     const root = document.getElementById('chat') || document;
     const cfg = normalizeAdapterSettings(ctx?.extensionSettings?.[SETTINGS_KEY] || {});
+    const allOwn = Array.from(root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`));
     if (!ctx || !cfg.enabled) {
-        root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`).forEach((btn) => btn.remove());
+        allOwn.forEach((btn) => btn.remove());
         return 0;
     }
-    root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`).forEach((btn) => {
-        const prev = btn.previousElementSibling;
-        if (!prev || !prev.classList?.contains('image-tag-button') || prev.closest('.mes') !== btn.closest('.mes')) {
-            btn.remove();
-        }
-    });
-    let count = 0;
+    ensureRouteRegenStyles();
+    const used = new Set();
+    let created = 0;
     for (const mesEl of root.querySelectorAll('.mes')) {
         const messageId = getMesIdFromElement(mesEl);
         if (messageId < 0) continue;
@@ -796,38 +879,69 @@ export function syncRouteRegenButtons(ctxOverride = null) {
         if (!blocks.length) continue;
         const textEl = mesEl.querySelector('.mes_text') || mesEl;
         const nativeButtons = Array.from(textEl.querySelectorAll('button.image-tag-button'));
+        if (!nativeButtons.length) continue;
         nativeButtons.forEach((nativeBtn, position) => {
             const block = findBlockForNativeButton(blocks, nativeBtn, position);
             if (!block) return;
-            const sibling = nativeBtn.nextElementSibling;
-            if (sibling?.classList?.contains(ROUTE_REGEN_CLASS)) {
-                sibling.dataset.sirBlockIndex = String(block.index);
-                sibling.dataset.sirMode = block.hasPlaceholder ? 'pending' : 'reuse';
-                sibling.title = routeRegenTitle(block);
-                styleRouteRegenButton(nativeBtn, sibling);
-                return;
+            const anchor = resolveRouteAnchor(nativeBtn);
+            const ownByKind = {};
+            for (const spec of ROUTE_REGEN_SPECS) {
+                const existing = Array.from(textEl.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`)).find((candidate) => (
+                    candidate.dataset.sirKind === spec.kind
+                    && candidate.dataset.sirMessageId === String(messageId)
+                    && candidate.dataset.sirBlockIndex === String(block.index)
+                ));
+                let btn = existing || null;
+                if (!btn) {
+                    btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = ROUTE_REGEN_CLASS;
+                    btn.textContent = '';
+                    btn.dataset.sirMessageId = String(messageId);
+                    btn.dataset.sirBlockIndex = String(block.index);
+                    btn.dataset.sirKind = spec.kind;
+                    btn.dataset.sirBaseLabel = spec.label;
+                    btn.dataset.label = spec.label;
+                    try { btn.setAttribute('aria-label', spec.label); } catch { /* ignore */ }
+                    btn.addEventListener('click', (event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        const kind = spec.kind;
+                        const clickNative = btn._sirNativeBtn || nativeBtn;
+                        handleRouteRegenClick(messageId, block.index, clickNative, btn, { forceLlm: kind === 'rewrite' }).catch((error) => {
+                            console.warn('[st-image-router] 手动路由按钮异常：', error);
+                        });
+                    });
+                    created += 1;
+                }
+                btn._sirNativeBtn = nativeBtn;
+                if (btn.dataset.sirBusy !== '1') {
+                    btn.disabled = false;
+                    btn.dataset.label = spec.label;
+                    btn.dataset.sirBaseLabel = spec.label;
+                }
+                btn.dataset.sirMode = block.hasPlaceholder ? 'pending' : (spec.kind === 'rewrite' ? 'rewrite' : 'reuse');
+                btn.title = routeRegenTitle(block, spec.kind);
+                styleCompanionButton(nativeBtn, btn, spec.kind);
+                ownByKind[spec.kind] = btn;
+                used.add(btn);
             }
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = ROUTE_REGEN_CLASS;
-            btn.textContent = '路由生图';
-            btn.dataset.sirMessageId = String(messageId);
-            btn.dataset.sirBlockIndex = String(block.index);
-            btn.dataset.sirMode = block.hasPlaceholder ? 'pending' : 'reuse';
-            btn.title = routeRegenTitle(block);
-            styleRouteRegenButton(nativeBtn, btn);
-            btn.addEventListener('click', (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                handleRouteRegenClick(messageId, block.index, nativeBtn, btn).catch((error) => {
-                    console.warn('[st-image-router] 手动路由按钮异常：', error);
-                });
-            });
-            nativeBtn.insertAdjacentElement('afterend', btn);
-            count += 1;
+            const routeBtn = ownByKind.route;
+            const rewriteBtn = ownByKind.rewrite;
+            if (routeBtn) {
+                if (routeBtn.previousElementSibling !== anchor) anchor.insertAdjacentElement('afterend', routeBtn);
+            }
+            if (rewriteBtn) {
+                if (!routeBtn || rewriteBtn.previousElementSibling !== routeBtn) {
+                    (routeBtn || anchor).insertAdjacentElement('afterend', rewriteBtn);
+                }
+            }
         });
     }
-    return count;
+    for (const own of root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`)) {
+        if (!used.has(own)) own.remove();
+    }
+    return created;
 }
 
 function scheduleRouteRegenSync(delay = 140) {
@@ -839,7 +953,8 @@ function scheduleRouteRegenSync(delay = 140) {
     }, delay);
 }
 
-async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
+async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, options = {}) {
+    const forceLlm = options.forceLlm === true;
     const ctx = getCtx();
     if (!ctx) {
         toast('error', 'SillyTavern 上下文不可用');
@@ -886,15 +1001,22 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
     }
     const rule = matched.rule;
     routeRegenBusy.add(busyKey);
-    const originalLabel = ownBtn.textContent;
+    const baseLabel = ownBtn.dataset?.sirBaseLabel || ownBtn.dataset?.label || ownBtn.textContent || (forceLlm ? '重新改写' : '路由生图');
+    const setOwnLabel = (label) => {
+        if (ownBtn.dataset) ownBtn.dataset.label = label;
+        if (!ownBtn.dataset || !ownBtn.dataset.sirKind) ownBtn.textContent = label;
+    };
     try {
         let prompt = String(block.originalPrompt || '').trim();
         let reused = true;
-        const validation = validateGeneratedPrompt(prompt, rule);
+        const validation = forceLlm
+            ? { ok: false, error: '重新改写：要求重新调用 LLM 生成提示词' }
+            : validateGeneratedPrompt(prompt, rule);
         if (!validation.ok) {
             reused = false;
             ownBtn.disabled = true;
-            ownBtn.textContent = '改写中…';
+            if (ownBtn.dataset) ownBtn.dataset.sirBusy = '1';
+            setOwnLabel('改写中…');
             const { profile } = getProfile(ctx, cfg.llm.profile);
             log(ctx, {
                 messageId,
@@ -903,7 +1025,9 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
                 status: 'info',
                 ruleName: rule.name,
                 targetProfile: rule.targetProfile,
-                message: `手动路由：已存提示词不适用当前规则（${validation.error}），重新调用 LLM 改写`,
+                message: forceLlm
+                    ? '重新改写并路由：开始调用 LLM 重新生成提示词'
+                    : `手动路由：已存提示词不适用当前规则（${validation.error}），重新调用 LLM 改写`,
             });
             const generated = await generatePromptForRule({
                 rule,
@@ -953,6 +1077,8 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
         nativeBtn.disabled = false;
         delete nativeBtn.dataset.sirRewriting;
         nativeBtn.click();
+        const modePrefix = forceLlm ? '重新改写并路由' : '手动路由生图';
+        const fallbackNote = matched.isFallback ? `（未命中，使用默认规则「${rule.name}」）` : '';
         log(ctx, {
             messageId,
             blockIndex: block.index,
@@ -965,13 +1091,13 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
             targetProfile: rule.targetProfile,
             promptPreview: preview(prompt),
             message: reused
-                ? `手动路由生图${matched.isFallback ? `（未命中，使用默认规则「${rule.name}」）` : ''}：复用已改写提示词（未调用 LLM），已交给目标档案`
-                : `手动路由生图${matched.isFallback ? `（未命中，使用默认规则「${rule.name}」）` : ''}：已重新调用 LLM 改写，已交给目标档案`,
+                ? `${modePrefix}${fallbackNote}：复用已改写提示词（未调用 LLM），已交给目标档案`
+                : `${modePrefix}${fallbackNote}：已重新调用 LLM ${forceLlm ? '生成新的提示词' : '改写'}，已交给目标档案`,
         });
         const via = matched.isFallback ? `默认规则「${rule.name}」` : '规则';
         toast('success', reused
             ? `已复用现有提示词，按${via}路由到「${rule.targetProfile}」`
-            : `已重新改写提示词，按${via}路由到「${rule.targetProfile}」`);
+            : `${forceLlm ? '已重新调用 LLM 改写' : '已重新改写'}提示词，按${via}路由到「${rule.targetProfile}」`);
     } catch (error) {
         const messageText = String(error?.message || error);
         log(ctx, {
@@ -987,7 +1113,8 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
     } finally {
         routeRegenBusy.delete(busyKey);
         ownBtn.disabled = false;
-        ownBtn.textContent = originalLabel;
+        if (ownBtn.dataset) delete ownBtn.dataset.sirBusy;
+        setOwnLabel(baseLabel);
     }
 }
 
