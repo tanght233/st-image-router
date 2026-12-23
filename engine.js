@@ -19,7 +19,7 @@ import {
     PENDING_PLACEHOLDER,
     parseImageBlocks,
     extractStyleText,
-    matchRules,
+    resolveRuleForStyle,
     buildLlmMessages,
     cleanLlmOutput,
     validateGeneratedPrompt,
@@ -477,16 +477,19 @@ export async function processMessage(messageId, options = {}) {
                         summary.results.push(results[localIndex]);
                         continue;
                     }
-                    const matched = matchRules(cfg.rules, style.text);
+                    const matched = resolveRuleForStyle(cfg, style.text);
                     if (!matched) {
                         results[localIndex] = { status: 'unmatched', reason: 'no-rule', styleText: style.text };
                         summary.unmatched += 1;
+                        const unmatchedMessage = cfg.unmatched === 'fallback'
+                            ? '未命中任何启用规则，且默认规则未选择或无效（请在设置→全局设置里配置默认规则）'
+                            : '未命中任何启用规则（可在设置→全局设置里启用默认规则处理）';
                         disableButton(button, '未匹配规则');
                         log(ctx, {
                             ...baseLog,
                             stage: 'match',
                             status: 'unmatched',
-                            message: `风格字段「${preview(style.text, 80)}」未命中任何启用规则`,
+                            message: `风格字段「${preview(style.text, 80)}」${unmatchedMessage}`,
                         });
                         summary.results.push(results[localIndex]);
                         continue;
@@ -501,7 +504,9 @@ export async function processMessage(messageId, options = {}) {
                         matchedBy: matched.matchedBy,
                         token: matched.token,
                         targetProfile: rule.targetProfile,
-                        message: `规则匹配成功，开始调用 LLM 改写提示词`,
+                        message: matched.isFallback
+                            ? `未命中链接规则，使用默认规则「${rule.name}」改写并路由`
+                            : '规则匹配成功，开始调用 LLM 改写提示词',
                     });
                     button.dataset.sirRewriting = '1';
                     button.textContent = '生成提示词中…';
@@ -716,6 +721,52 @@ function routeRegenTitle(block) {
 }
 
 /**
+ * Make the companion button readable in every theme. Prefer the native
+ * st-chatu8 image button's computed colors (so it matches that purple pill);
+ * when computed styles are unavailable or transparent, fall back to a solid
+ * high-contrast palette instead of the browser's unstyled white-on-white.
+ */
+function styleRouteRegenButton(nativeBtn, btn) {
+    if (!btn || !btn.style) return;
+    btn.style.marginLeft = '6px';
+    btn.style.padding = '4px 10px';
+    btn.style.borderRadius = '8px';
+    btn.style.border = '1px solid rgba(255, 255, 255, 0.38)';
+    btn.style.backgroundColor = '#6d4bd8';
+    btn.style.backgroundImage = 'none';
+    btn.style.color = '#ffffff';
+    btn.style.fontSize = 'inherit';
+    btn.style.fontWeight = '600';
+    btn.style.lineHeight = '1.4';
+    btn.style.cursor = 'pointer';
+    btn.style.whiteSpace = 'nowrap';
+    btn.style.opacity = '1';
+    btn.style.verticalAlign = 'middle';
+    try {
+        if (typeof getComputedStyle !== 'function' || !nativeBtn) return;
+        const cs = getComputedStyle(nativeBtn);
+        if (!cs) return;
+        const bg = String(cs.backgroundColor || '');
+        const hasBg = Boolean(bg) && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)';
+        const hasBgImage = cs.backgroundImage && cs.backgroundImage !== 'none';
+        if (hasBg) btn.style.backgroundColor = bg;
+        if (hasBgImage) btn.style.backgroundImage = cs.backgroundImage;
+        if ((hasBg || hasBgImage) && cs.color) {
+            btn.style.color = cs.color;
+            btn.style.border = '1px solid rgba(255, 255, 255, 0.45)';
+        }
+        if (cs.borderRadius) btn.style.borderRadius = cs.borderRadius;
+        if (cs.fontSize) btn.style.fontSize = cs.fontSize;
+        if (cs.fontWeight) btn.style.fontWeight = cs.fontWeight;
+        if (cs.fontFamily) btn.style.fontFamily = cs.fontFamily;
+        if (cs.paddingTop && cs.paddingRight) {
+            btn.style.padding = `${cs.paddingTop} ${cs.paddingRight}`;
+        }
+        btn.style.boxShadow = 'inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 1px 4px rgba(0, 0, 0, 0.28)';
+    } catch { /* keep fallback palette */ }
+}
+
+/**
  * Add a "路由生图" companion button right after every native st-chatu8 image
  * button. Processed blocks reuse their stored final prompt (no extra LLM
  * call); pending/invalid blocks fall back to the normal LLM rewrite flow.
@@ -753,6 +804,7 @@ export function syncRouteRegenButtons(ctxOverride = null) {
                 sibling.dataset.sirBlockIndex = String(block.index);
                 sibling.dataset.sirMode = block.hasPlaceholder ? 'pending' : 'reuse';
                 sibling.title = routeRegenTitle(block);
+                styleRouteRegenButton(nativeBtn, sibling);
                 return;
             }
             const btn = document.createElement('button');
@@ -763,7 +815,7 @@ export function syncRouteRegenButtons(ctxOverride = null) {
             btn.dataset.sirBlockIndex = String(block.index);
             btn.dataset.sirMode = block.hasPlaceholder ? 'pending' : 'reuse';
             btn.title = routeRegenTitle(block);
-            btn.style.cssText = 'margin-left:6px;padding:2px 8px;border-radius:6px;cursor:pointer;font-size:inherit;line-height:inherit;';
+            styleRouteRegenButton(nativeBtn, btn);
             btn.addEventListener('click', (event) => {
                 event.preventDefault();
                 event.stopPropagation();
@@ -823,10 +875,13 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
         toast('error', `imgthink 中没有找到匹配字段：${cfg.matchFields.join('、') || '（整段）'}`);
         return;
     }
-    const matched = matchRules(cfg.rules, style.text);
+    const matched = resolveRuleForStyle(cfg, style.text);
     if (!matched) {
-        toast('error', '该图未命中任何启用规则，无法路由');
-        log(ctx, { messageId, blockIndex, stage: 'manual-route', status: 'error', message: '手动路由：未命中任何启用规则' });
+        const errorText = cfg.unmatched === 'fallback'
+            ? '该图未命中任何启用规则，且默认规则未选择或无效（请在设置→全局设置里选择默认规则）'
+            : '该图未命中任何启用规则（可在设置→全局设置里启用「使用默认规则」）';
+        toast('error', errorText);
+        log(ctx, { messageId, blockIndex, stage: 'manual-route', status: 'error', message: `手动路由：${errorText}` });
         return;
     }
     const rule = matched.rule;
@@ -910,12 +965,13 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn) {
             targetProfile: rule.targetProfile,
             promptPreview: preview(prompt),
             message: reused
-                ? '手动路由生图：复用已改写提示词（未调用 LLM），已交给目标档案'
-                : '手动路由生图：已重新调用 LLM 改写，已交给目标档案',
+                ? `手动路由生图${matched.isFallback ? `（未命中，使用默认规则「${rule.name}」）` : ''}：复用已改写提示词（未调用 LLM），已交给目标档案`
+                : `手动路由生图${matched.isFallback ? `（未命中，使用默认规则「${rule.name}」）` : ''}：已重新调用 LLM 改写，已交给目标档案`,
         });
+        const via = matched.isFallback ? `默认规则「${rule.name}」` : '规则';
         toast('success', reused
-            ? `已复用现有提示词，按规则路由到「${rule.targetProfile}」`
-            : `已重新改写提示词，按规则路由到「${rule.targetProfile}」`);
+            ? `已复用现有提示词，按${via}路由到「${rule.targetProfile}」`
+            : `已重新改写提示词，按${via}路由到「${rule.targetProfile}」`);
     } catch (error) {
         const messageText = String(error?.message || error);
         log(ctx, {
@@ -1057,9 +1113,12 @@ export async function testImgthinkWithLlm({ imgthink, ctxOverride = null, fetchI
     if (!style.text) {
         return { ok: false, error: `imgthink 中没有找到匹配字段：${cfg.matchFields.join('、') || '（整段）'}`, style };
     }
-    const matched = matchRules(cfg.rules, style.text);
+    const matched = resolveRuleForStyle(cfg, style.text);
     if (!matched) {
-        return { ok: false, error: `风格字段「${preview(style.text, 80)}」没有命中任何启用规则`, style, matched: null };
+        const error = cfg.unmatched === 'fallback'
+            ? `风格字段「${preview(style.text, 80)}」没有命中任何启用规则，且默认规则未选择或无效`
+            : `风格字段「${preview(style.text, 80)}」没有命中任何启用规则`;
+        return { ok: false, error, style, matched: null };
     }
     try {
         const { profile } = getProfile(ctx, cfg.llm.profile);
@@ -1078,6 +1137,7 @@ export async function testImgthinkWithLlm({ imgthink, ctxOverride = null, fetchI
             rule: { id: matched.rule.id, name: matched.rule.name, targetProfile: matched.rule.targetProfile },
             matchedBy: matched.matchedBy,
             token: matched.token,
+            isFallback: Boolean(matched.isFallback),
             prompt: generated.prompt,
             elapsedMs: Date.now() - started,
             attempts: generated.attempts,

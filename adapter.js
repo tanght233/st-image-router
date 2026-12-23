@@ -209,6 +209,7 @@ export function createDefaultAdapterSettings() {
         cache: true,
         retries: 1,
         unmatched: 'skip',
+        defaultRuleId: '',
         logs: [],
         cachedModels: [],
     };
@@ -255,7 +256,8 @@ export function normalizeAdapterSettings(raw) {
         concurrency: clampInt(input.concurrency, 1, 5, defaults.concurrency),
         cache: input.cache !== false && input.cache !== 'false',
         retries: clampInt(input.retries, 0, 3, defaults.retries),
-        unmatched: 'skip',
+        unmatched: input.unmatched === 'fallback' ? 'fallback' : 'skip',
+        defaultRuleId: String(input.defaultRuleId || '').trim(),
         logs: Array.isArray(input.logs) ? input.logs.slice(-MAX_LOGS) : [],
         cachedModels: Array.isArray(input.cachedModels) ? input.cachedModels : [],
     };
@@ -338,6 +340,31 @@ export function matchRules(rules, styleText) {
         if (!String(rule.promptRule || '').trim()) continue;
         const match = matchRuleText(rule, styleText);
         if (match.matched) return { rule, ...match };
+    }
+    return null;
+}
+
+/** The chosen fallback rule in the active rule set, even if disabled/unmatched. */
+export function findDefaultRule(cfg) {
+    const id = String(cfg?.defaultRuleId || '').trim();
+    if (!id) return null;
+    const rule = (cfg?.rules || []).find((entry) => entry && entry.id === id) || null;
+    if (!rule) return null;
+    if (!String(rule.targetProfile || '').trim() || !String(rule.promptRule || '').trim()) return null;
+    return rule;
+}
+
+/**
+ * Match a rule normally; when nothing matches and cfg.unmatched === 'fallback',
+ * reuse the human-selected default rule (ignoring its keywords/enabled flag)
+ * so a block is never dead just because no link rule matched.
+ */
+export function resolveRuleForStyle(cfg, styleText) {
+    const matched = matchRules(cfg?.rules || [], styleText);
+    if (matched) return { ...matched, isFallback: false };
+    if (String(cfg?.unmatched || 'skip') === 'fallback') {
+        const rule = findDefaultRule(cfg);
+        if (rule) return { rule, matchedBy: 'fallback', token: '', isFallback: true };
     }
     return null;
 }

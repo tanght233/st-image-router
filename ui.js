@@ -68,6 +68,29 @@ function ruleSetOptions(cfg) {
     )).join('');
 }
 
+function defaultRuleOptions(cfg) {
+    const rules = Array.isArray(cfg?.rules) ? cfg.rules : [];
+    const selected = String(cfg?.defaultRuleId || '').trim();
+    const valid = selected && rules.some((rule) => rule.id === selected);
+    const items = rules.map((rule) => {
+        const target = String(rule.targetProfile || '').trim();
+        const state = rule.enabled === false ? '（已停用）' : '';
+        return `<option value="${escapeHtml(rule.id)}"${rule.id === selected ? ' selected' : ''}>${escapeHtml(rule.name || '未命名规则')}${state}${target ? ` → ${escapeHtml(target)}` : ''}</option>`;
+    });
+    const placeholder = `<option value=""${selected ? '' : ' selected'}>— 未选择 —</option>`;
+    const stale = selected && !valid
+        ? `<option value="${escapeHtml(selected)}" selected>（当前规则集已无此规则，请重新选择）</option>`
+        : '';
+    return placeholder + stale + items.join('');
+}
+
+function hasValidDefaultRule(cfg) {
+    const id = String(cfg?.defaultRuleId || '').trim();
+    if (!id) return false;
+    const rule = (cfg?.rules || []).find((entry) => entry && entry.id === id);
+    return Boolean(rule && String(rule.targetProfile || '').trim() && String(rule.promptRule || '').trim());
+}
+
 function makeUniqueRuleSetName(cfg, baseName) {
     const desired = String(baseName || '新规则集').trim() || '新规则集';
     const names = new Set((cfg.ruleSets || []).map((set) => String(set.name || '').trim()));
@@ -80,6 +103,12 @@ function makeUniqueRuleSetName(cfg, baseName) {
 
 function persist(ctx, nextSettings) {
     const clean = normalizeAdapterSettings(nextSettings);
+    if (clean.unmatched === 'fallback' && !hasValidDefaultRule(clean)) {
+        const rules = clean.rules || [];
+        const usable = (rule) => rule && String(rule.targetProfile || '').trim() && String(rule.promptRule || '').trim();
+        const pick = rules.find((rule) => rule.enabled !== false && usable(rule)) || rules.find(usable);
+        clean.defaultRuleId = pick ? pick.id : '';
+    }
     ctx.extensionSettings[SETTINGS_KEY] = clean;
     try { ctx.saveSettingsDebounced?.(); } catch { /* ignore */ }
     return clean;
@@ -270,6 +299,20 @@ function buildPaneHtml(ctx) {
             <input type="checkbox" data-global="cache"${cfg.cache ? ' checked' : ''}>
             <span>缓存已生成的提示词 <span class="sir2-hint-inline">同消息、同规则、同 imgthink 不重复调用 LLM</span></span>
           </label>
+          <label class="sir2-field">
+            <span class="sir2-field-label">未命中规则时 <span class="sir2-field-hint">默认处理</span></span>
+            <select data-global="unmatched">
+              <option value="skip"${cfg.unmatched === 'fallback' ? '' : ' selected'}>跳过（禁用该图按钮）</option>
+              <option value="fallback"${cfg.unmatched === 'fallback' ? ' selected' : ''}>使用默认规则改写并按路由生图</option>
+            </select>
+          </label>
+          <label class="sir2-field">
+            <span class="sir2-field-label">默认规则 <span class="sir2-field-hint">未命中时忽略关键词与启停状态，按它的目标档案和改写规则执行</span></span>
+            <select data-global="defaultRuleId">${defaultRuleOptions(cfg)}</select>
+          </label>
+          ${cfg.unmatched === 'fallback' && !hasValidDefaultRule(cfg)
+              ? '<div class="sir2-hint sir2-field-full">⚠ 已选择「使用默认规则」，但当前规则集中没有有效的默认规则（需填写目标档案和生图提示词规则）；请在上方选择，否则未命中的图仍会被跳过。</div>'
+              : ''}
         </div>
       </section>
 
@@ -337,6 +380,18 @@ function setGlobalField(target) {
     else if (key === 'llm.profile') cfg.llm.profile = String(val || '默认');
     else if (key === 'llm.maxTokens') cfg.llm.maxTokens = Math.max(128, Math.min(32768, parseInt(val, 10) || 4096));
     else if (key === 'llm.timeoutMsSec') cfg.llm.timeoutMs = Math.max(5000, Math.min(600000, (parseInt(val, 10) || 120) * 1000));
+    else if (key === 'unmatched') {
+        cfg.unmatched = val === 'fallback' ? 'fallback' : 'skip';
+        persist(ctx, cfg);
+        renderPane();
+        return;
+    }
+    else if (key === 'defaultRuleId') {
+        cfg.defaultRuleId = String(val || '').trim();
+        persist(ctx, cfg);
+        renderPane();
+        return;
+    }
     persist(ctx, cfg);
 }
 

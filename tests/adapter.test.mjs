@@ -10,6 +10,8 @@ import {
     extractStyleText,
     matchRuleText,
     matchRules,
+    resolveRuleForStyle,
+    findDefaultRule,
     parseImageBlocks,
     findPendingPlaceholders,
     ensureUniquePendingTokens,
@@ -56,6 +58,8 @@ test('default settings and normalization keep human-editable rules/options', () 
     assert.deepEqual(d.matchFields, ['画风判断', '画风锁']);
     assert.equal(d.concurrency, 2);
     assert.equal(d.cache, true);
+    assert.equal(d.unmatched, 'skip');
+    assert.equal(d.defaultRuleId, '');
     const n = normalizeAdapterSettings({
         enabled: 'true',
         matchFields: '画风判断\n画风锁',
@@ -123,6 +127,51 @@ test('priority selects first matching enabled rule and skips incomplete rules', 
     assert.equal(m.rule.id, 'r-anime');
     assert.equal(matchRules([disabled, noTarget, noPrompt, RULE_ANIME], '写实'), null);
     assert.equal(matchRules([], '写实'), null);
+});
+
+test('unmatched style falls back to the configured default rule (ignoring keywords and enabled flag)', () => {
+    const fallbackRule = normalizeRule({
+        id: 'fallback-anima',
+        name: '默认 → Anima',
+        enabled: false,
+        priority: 1,
+        keywords: ['永远不匹配的关键词'],
+        regex: [],
+        targetProfile: '20_Anima_基础_turbo8步',
+        promptRule: '只输出英文标签',
+    });
+    const skipCfg = normalizeAdapterSettings({ unmatched: 'skip', defaultRuleId: 'fallback-anima', rules: [RULE_ANIME, fallbackRule] });
+    assert.equal(skipCfg.unmatched, 'skip');
+    assert.equal(resolveRuleForStyle(skipCfg, '完全没有命中任何规则'), null);
+
+    const fallbackCfg = normalizeAdapterSettings({ unmatched: 'fallback', defaultRuleId: 'fallback-anima', rules: [RULE_ANIME, fallbackRule] });
+    assert.equal(fallbackCfg.unmatched, 'fallback');
+    assert.equal(fallbackCfg.defaultRuleId, 'fallback-anima');
+    const fallback = resolveRuleForStyle(fallbackCfg, '完全没有命中任何规则');
+    assert.equal(fallback.isFallback, true);
+    assert.equal(fallback.matchedBy, 'fallback');
+    assert.equal(fallback.token, '');
+    assert.equal(fallback.rule.id, 'fallback-anima');
+    assert.equal(fallback.rule.targetProfile, '20_Anima_基础_turbo8步');
+
+    // A real hit still wins over the fallback.
+    const direct = resolveRuleForStyle(fallbackCfg, '这一轮是二次元动漫');
+    assert.equal(direct.isFallback, false);
+    assert.equal(direct.rule.id, 'r-anime');
+
+    // Unknown unmatched values normalize to skip; invalid/missing default rules never throw.
+    const legacy = normalizeAdapterSettings({ unmatched: 'something-else', defaultRuleId: 'fallback-anima', rules: [fallbackRule] });
+    assert.equal(legacy.unmatched, 'skip');
+    const missing = normalizeAdapterSettings({ unmatched: 'fallback', defaultRuleId: 'missing', rules: [RULE_ANIME] });
+    assert.equal(findDefaultRule(missing), null);
+    assert.equal(resolveRuleForStyle(missing, '完全没有命中任何规则'), null);
+    const incomplete = normalizeAdapterSettings({
+        unmatched: 'fallback',
+        defaultRuleId: 'bad',
+        rules: [{ id: 'bad', name: '缺目标', keywords: ['x'], targetProfile: '', promptRule: '' }],
+    });
+    assert.equal(findDefaultRule(incomplete), null);
+    assert.equal(resolveRuleForStyle(incomplete, '完全没命中'), null);
 });
 
 test('parseImageBlocks finds only imgthink blocks and extracts anchors/placeholder', () => {
