@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — 路由管线 v3（2026-12-23）
+## 3.0.0 — 路由管线 v3（2026-12-24）
 
 - 新增纯逻辑 `router.js` 与三阶段路由：阶段 1 硬覆盖 `override` / 基底短板 `baseReject`；阶段 2 `hybrid` 角色卡/会话基底直通；阶段 3 独立快速 Router LLM 读能力卡做白名单 JSON 选模，失败自动降级增强规则引擎与最终兜底。
 - `<imgthink>` 全字段解析；结构化条件支持 `fields / allOf / anyOf / exclude / fieldsNonEmpty`；旧关键词/正则规则加载时等价翻译。
