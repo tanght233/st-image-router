@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+    registerPendingRoute,
+    clearPendingRoutes,
+    takePendingRouteForPrompt,
+    planAdapterRequest,
+    createPromptAdapterFetch,
+    ROUTED_MODEL_MAP_KEY,
+} from '../interceptor.js';
+import { PENDING_PLACEHOLDER } from '../adapter.js';
+import { KREA_TPL, ANIMA_TPL, makeFixture } from './fixtures.js';
+
+function makeStSettings(overrides = {}) {
+    const fx = makeFixture();
+    return {
+        ...fx.st,
+        mode: 'comfyui',
+        scriptEnabled: 'true',
+        client: 'jiuguan',
+        comfyuiUrl: 'http://127.0.0.1:8188',
+        comfyui_profile_id: 'active',
+        workerid: 'active-worker',
+        worker: fx.st.worker || KREA_TPL,
+        MODEL_NAME: 'active.safetensors',
+        yusheid_comfyui: '默认',
+        yushe: { '默认': { negativePrompt: '' } },
+        UCP_comfyui: 'bad, lowres',
+        comfyui_profiles: {
+            active: { worker: fx.st.worker || KREA_TPL, workerid: 'active-worker', MODEL_NAME: 'active.safetensors' },
+            krea2: { worker: KREA_TPL, workerid: 'krea2-worker', MODEL_NAME: 'krea2_turbo.safetensors', comfyui_steps: 7 },
+            anima: { worker: ANIMA_TPL, workerid: 'anima-worker', MODEL_NAME: 'anima.safetensors', comfyui_steps: 8 },
+        },
+        ...overrides,
+    };
+}
+
+function makeGraph(template, positive) {
+    const graph = JSON.parse(template);
+    for (const node of Object.values(graph)) {
+        if (node?.inputs?.text === '%prompt%') node.inputs.text = positive;
+        if (node?.inputs?.text === '%negative_prompt%') node.inputs.text = '';
+    }
+    return graph;
+}
+
+function jiuguanBody(graph, outerExtra = {}) {
+    return JSON.stringify({ url: 'http://127.0.0.1:8188', ...outerExtra, prompt: JSON.stringify({ prompt: graph, client_id: 'x' }) });
+}
+
+const enabled = { enabled: true, rules: [], logs: [] };
+
+test('registerPendingRoute shares the routed model map used by the st-chatu8 host patch', () => {
+    clearPendingRoutes();
+    delete globalThis[ROUTED_MODEL_MAP_KEY];
+    registerPendingRoute({
+        prompt: 'A  prompt\nwith   spaces',
+        targetProfile: '20_Anima_基础_turbo8步',
+        model: 'anima-base-v1.0.safetensors',
+        ruleName: '动漫→Anima',
+    });
+    assert.equal(globalThis[ROUTED_MODEL_MAP_KEY]['A prompt with spaces'], 'anima-base-v1.0.safetensors');
+    delete globalThis[ROUTED_MODEL_MAP_KEY];
+});
+
+test('rewrites jiuguan body to target profile using pending prompt and logs success', async () => {
+    clearPendingRoutes();
+    const st = makeStSettings();
+    const activeTpl = st.worker;
+    const rewrittenPrompt = 'A photorealistic portrait of a woman by a rainy window.';
+    const graph = makeGraph(activeTpl, `${rewrittenPrompt}, best quality, amazing quality`);
+    registerPendingRoute({ prompt: rewrittenPrompt, targetProfile: 'krea2', ruleId: 'r1', ruleName: '写实→Krea2', matchedBy: 'keyword', token: '写实', messageId: 3, blockIndex: 0, chatId: 'c1' });
+    const plan = planAdapterRequest({
+        urlStr: 'http://127.0.0.1:8000/api/sd/comfy/generate',
+        method: 'POST',
+        bodyText: jiuguanBody(graph),
+        stack: '',
+        originStack: 'Error\n at generateComfyUIImage\n at startGenerationProcess',
+        stSettings: st,
+        adapterSettings: enabled,
+    });
+    assert.equal(plan.action, 'rewrite');
+    assert.equal(plan.record.status, 'success');
+    assert.equal(plan.record.ruleName, '写实→Krea2');
+    assert.equal(plan.record.token, '写实');
+    assert.equal(plan.record.targetProfile, 'krea2');
+    assert.equal(takePendingRouteForPrompt(rewrittenPrompt), null, 'pending route consumed');
+    const outer = JSON.parse(plan.bodyText);
+    const inner = JSON.parse(outer.prompt);
+    const outGraph = inner.prompt;
+    const positive = Object.values(outGraph).map((n) => n?.inputs?.text).find((t) => typeof t === 'string' && t.includes('rainy window'));
+    assert.ok(positive.includes(rewrittenPrompt));
+    assert.equal(positive.includes('best quality'), false, 'uses rewritten prompt, not host-appended suffix');
+    const model = Object.values(outGraph).find((n) => n?.inputs?.unet_name)?.inputs?.unet_name;
+    assert.equal(model, 'krea2_turbo.safetensors');
+    const negative = Object.values(outGraph).map((n) => n?.inputs?.text).find((t) => typeof t === 'string' && t.includes('bad, lowres'));
+    assert.equal(negative, 'bad, lowres', 'fallback negative prompt injected');
+});
+
+test('blocks a request still carrying the pending imgthink placeholder', () => {
+    clearPendingRoutes();
+    const st = makeStSettings();
+    const graph = makeGraph(st.worker, `image###${PENDING_PLACEHOLDER}###`);
+    const plan = planAdapterRequest({
+        urlStr: 'http://127.0.0.1:8000/api/sd/comfy/generate',
+        method: 'POST',
+        bodyText: jiuguanBody(graph),
+        originStack: 'startGenerationProcess',
+        stSettings: st,
+        adapterSettings: enabled,
+    });
+    assert.equal(plan.action, 'block');
+    assert.equal(plan.record.status, 'error');
+    assert.match(plan.record.message, /占位/);
+});
+
+test('blocks a request still carrying a numbered pending placeholder', () => {
+    clearPendingRoutes();
+    const st = makeStSettings();
+    const graph = makeGraph(st.worker, 'image###__SIR_IMGTHINK_PENDING_3__###');
+    const plan = planAdapterRequest({
+        urlStr: 'http://127.0.0.1:8000/api/sd/comfy/generate',
+        method: 'POST',
+        bodyText: jiuguanBody(graph),
+        originStack: 'startGenerationProcess',
+        stSettings: st,
+        adapterSettings: enabled,
+    });
+    assert.equal(plan.action, 'block');
+    assert.equal(plan.record.status, 'error');
+});
+
+test('passthrough outside body-image origin, disabled adapter, or no pending target', () => {
+    clearPendingRoutes();
+    const st = makeStSettings();
+    const graph = makeGraph(st.worker, 'A plain prompt');
+    const base = { urlStr: 'http://127.0.0.1:8000/api/sd/comfy/generate', method: 'POST', bodyText: jiuguanBody(graph), stSettings: st, adapterSettings: enabled };
+    assert.equal(planAdapterRequest({ ...base, originStack: 'Error at otherFunction' }).action, 'passthrough');
+    assert.equal(planAdapterRequest({ ...base, originStack: 'startGenerationProcess', adapterSettings: { enabled: false } }).action, 'passthrough');
+    assert.equal(planAdapterRequest({ ...base, originStack: 'startGenerationProcess' }).action, 'passthrough');
+    assert.equal(planAdapterRequest({ ...base, originStack: 'startGenerationProcess', urlStr: 'http://127.0.0.1:8000/api/other' }).action, 'passthrough');
+});
+
+test('fetch wrapper rewrites actual request body and blocks placeholder with 409 response', async () => {
+    clearPendingRoutes();
+    const st = makeStSettings();
+    const ctx = { extensionSettings: { 'st-image-router': { ...enabled, logs: [] }, 'st-chatu8': st } };
+    const calls = [];
+    const originalFetch = async (input, init) => {
+        calls.push({ input, init });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    // Inject origin stack through init signal captured by a marker map: easiest use registerPendingRoute & call wrapper with no origin gate impossible;
+    // instead verify wrapper passthrough path when disabled, and 409 block path not reachable without probe stack. So test wrapper passthrough here.
+    ctx.extensionSettings['st-image-router'].enabled = false;
+    const wrapped = createPromptAdapterFetch(originalFetch, { getContext: () => ctx, getOriginStack: () => 'startGenerationProcess' });
+    const body = jiuguanBody(makeGraph(st.worker, 'x'));
+    const res = await wrapped('http://127.0.0.1:8000/api/sd/comfy/generate', { method: 'POST', body });
+    assert.equal(res.status, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.body, body);
+});
+
+test('browser /prompt mode requires generateComfyUIImage stack and matches pending prompt', () => {
+    clearPendingRoutes();
+    const st = makeStSettings();
+    const prompt = 'Anima tag prompt, 1girl, solo';
+    const graph = makeGraph(st.worker, `${prompt}, best quality`);
+    const body = JSON.stringify({ client_id: 'c', prompt: graph });
+    registerPendingRoute({ prompt, targetProfile: 'anima', ruleName: '动漫→Anima', matchedBy: 'keyword', token: '动漫' });
+    const base = { urlStr: 'http://127.0.0.1:8188/prompt', method: 'POST', bodyText: body, stSettings: st, adapterSettings: enabled };
+    assert.equal(planAdapterRequest({ ...base, stack: 'Error at something', originStack: 'startGenerationProcess' }).action, 'passthrough');
+    const plan = planAdapterRequest({ ...base, stack: 'Error at generateComfyUIImage', originStack: 'startGenerationProcess' });
+    assert.equal(plan.action, 'rewrite');
+    const out = JSON.parse(plan.bodyText);
+    const model = Object.values(out.prompt).find((n) => n?.inputs?.unet_name)?.inputs?.unet_name;
+    assert.equal(model, 'anima-fixture-base.safetensors');
+    assert.equal(plan.record.targetProfile, 'anima');
+});

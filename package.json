@@ -1,0 +1,14 @@
+{
+  "name": "st-image-router",
+  "version": "2.0.4",
+  "private": true,
+  "type": "module",
+  "description": "SillyTavern imgthink prompt adapter: routes human-edited link rules to target ComfyUI profiles without modifying st-chatu8 at runtime. Includes an optional host patch script for genParams.model display.",
+  "scripts": {
+    "postinstall": "node patch-chatu8-host.mjs --apply --optional",
+    "patch-host": "node patch-chatu8-host.mjs --apply",
+    "restore-host": "node patch-chatu8-host.mjs --restore",
+    "host-status": "node patch-chatu8-host.mjs --status",
+    "test": "node --test tests/adapter.test.mjs tests/interceptor-adapter.test.mjs tests/workflow.test.mjs tests/host-patch.test.mjs"
+  }
+}

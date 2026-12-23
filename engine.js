@@ -1,0 +1,803 @@
+/**
+ * st-image-router v2 — imgthink prompt adapter runtime.
+ *
+ * Flow per new assistant message:
+ *   1. Read raw ctx.chat[id].mes, find <image><imgthink>... blocks with our
+ *      pending placeholder image###__SIR_IMGTHINK_PENDING__###.
+ *   2. Match only configured style fields against human-edited link rules.
+ *   3. Ask the configured LLM (default: st-chatu8 llm_profiles['默认'],
+ *      deepseek-v4.1-flash) to rewrite each matched imgthink using that rule's
+ *      editable promptRule.
+ *   4. Replace the placeholder in raw chat text + save chat, update the native
+ *      st-chatu8 button's dataset.link, register the target profile, click it.
+ *   5. st-chatu8 sends the request; interceptor renders target workflow; host
+ *      inserts/persists the resulting image natively.
+ */
+import {
+    SETTINGS_KEY,
+    ROUTE_EVENT,
+    PENDING_PLACEHOLDER,
+    parseImageBlocks,
+    extractStyleText,
+    matchRules,
+    buildLlmMessages,
+    cleanLlmOutput,
+    validateGeneratedPrompt,
+    extractOpenAiContent,
+    makeCacheKey,
+    replacePendingPlaceholders,
+    findPendingPlaceholders,
+    ensureUniquePendingTokens,
+    normalizeAdapterSettings,
+    appendAdapterLog,
+    hashText,
+} from './adapter.js';
+import { registerPendingRoute, getPendingRoutes } from './interceptor.js';
+import { resolveTargetModel } from './workflow.js';
+
+const promptCache = new Map();
+const inFlightMessages = new Set();
+const attemptedMessages = new Set();
+const scheduledTimers = new Map();
+let booted = false;
+let listenersBound = false;
+let clickGuardBound = false;
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getCtx() {
+    try { return globalThis.SillyTavern?.getContext?.() ?? null; } catch { return null; }
+}
+
+function toast(type, message) {
+    try {
+        if (globalThis.toastr?.[type]) globalThis.toastr[type](message);
+    } catch { /* ignore */ }
+}
+
+function getProfile(ctx, profileName) {
+    const st = ctx?.extensionSettings?.['st-chatu8'];
+    const profiles = st?.llm_profiles || {};
+    const name = String(profileName || '默认').trim() || '默认';
+    const profile = profiles[name];
+    if (!profile || typeof profile !== 'object') {
+        throw new Error(`找不到可用的 LLM API 配置「${name}」（请在智绘姬 LLM 设置里确认 API 配置）`);
+    }
+    if (!String(profile.api_url || '').trim()) throw new Error(`LLM API 配置「${name}」缺少 api_url`);
+    if (!String(profile.model || '').trim()) throw new Error(`LLM API 配置「${name}」缺少 model`);
+    return { name, profile };
+}
+
+export function getLlmProfileInfo(ctx) {
+    const st = ctx?.extensionSettings?.['st-chatu8'];
+    return Object.keys(st?.llm_profiles || {});
+}
+
+function parseCustomHeaders(raw) {
+    if (!raw) return {};
+    try {
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            return Object.fromEntries(Object.entries(obj).map(([k, v]) => [String(k), String(v)]));
+        }
+    } catch { /* ignore invalid custom headers */ }
+    const headers = {};
+    for (const line of String(raw).split(/\r?\n/)) {
+        const idx = line.indexOf(':');
+        if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+    }
+    return headers;
+}
+
+function readErrorBody(text) {
+    const raw = String(text ?? '').trim();
+    if (!raw) return '';
+    try {
+        const j = JSON.parse(raw);
+        const message = j?.error?.message || j?.message || j?.error || '';
+        if (typeof message === 'string') return message.slice(0, 300);
+        return JSON.stringify(message).slice(0, 300);
+    } catch {
+        return raw.slice(0, 300);
+    }
+}
+
+/** Call the configured OpenAI-compatible chat completion endpoint. */
+export async function callChatCompletions({ profile, messages, llmSettings, fetchImpl = globalThis.fetch }) {
+    const apiUrl = String(profile?.api_url || '').trim().replace(/\/+$/, '');
+    if (!apiUrl) throw new Error('LLM API 地址为空');
+    const url = /\/chat\/completions$/i.test(apiUrl) ? apiUrl : `${apiUrl}/chat/completions`;
+    const headers = {
+        'Content-Type': 'application/json',
+    };
+    if (profile.api_key) headers.Authorization = `Bearer ${profile.api_key}`;
+    if (profile.enable_custom_headers === true || profile.enable_custom_headers === 'true') {
+        Object.assign(headers, parseCustomHeaders(profile.custom_headers));
+    }
+    const body = {
+        model: profile.model,
+        messages,
+        stream: false,
+        temperature: Number.isFinite(Number(llmSettings?.temperature)) ? Number(llmSettings.temperature) : 0.4,
+        max_tokens: Number.isFinite(Number(llmSettings?.maxTokens)) ? Number(llmSettings.maxTokens) : 4096,
+    };
+    if (profile.reasoning_effort) body.reasoning_effort = profile.reasoning_effort;
+    const controller = new AbortController();
+    const timeoutMs = Number.isFinite(Number(llmSettings?.timeoutMs)) ? Number(llmSettings.timeoutMs) : 120000;
+    const timer = setTimeout(() => controller.abort(new Error('LLM 请求超时')), timeoutMs);
+    try {
+        let response;
+        try {
+            response = await fetchImpl(url, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(body),
+                signal: controller.signal,
+            });
+        } catch (error) {
+            if (controller.signal.aborted) throw new Error(`LLM 请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+            throw new Error(`LLM 请求失败：${error?.message || error}`);
+        }
+        if (!response.ok) {
+            const text = await response.text().catch(() => '');
+            throw new Error(`LLM API HTTP ${response.status}${readErrorBody(text) ? `：${readErrorBody(text)}` : ''}`);
+        }
+        let json;
+        try {
+            json = await response.json();
+        } catch {
+            throw new Error('LLM API 返回的不是 JSON（请检查网关/模型是否兼容非流式请求）');
+        }
+        const extracted = extractOpenAiContent(json);
+        if (!extracted.content.trim()) {
+            throw new Error(`LLM 返回内容为空（finish_reason=${extracted.finishReason || 'unknown'}${extracted.hasReasoning ? `，reasoning=${extracted.reasoningLength}字符` : ''}）`);
+        }
+        return extracted;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/** Generate & validate a single model prompt using a human-edited rule. */
+export async function generatePromptForRule({
+    rule,
+    imgthink,
+    profile,
+    settings,
+    fetchImpl = globalThis.fetch,
+    cacheKey = '',
+    useCache = true,
+    onAttempt = null,
+}) {
+    if (!rule || !String(rule.promptRule || '').trim()) throw new Error('规则缺少生图提示词规则文本');
+    if (!profile) throw new Error('缺少 LLM API 配置');
+    const cfg = normalizeAdapterSettings(settings || {});
+    const key = cacheKey || makeCacheKey({ chatId: '', messageId: '', blockIndex: '', rule, imgthink });
+    if (useCache && cfg.cache && cacheKey && promptCache.has(cacheKey)) {
+        return { prompt: promptCache.get(cacheKey), cached: true, attempts: 0 };
+    }
+    const messages = buildLlmMessages({ rule, imgthink });
+    let lastError = null;
+    const attempts = Math.max(1, (cfg.retries || 0) + 1);
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        try {
+            if (typeof onAttempt === 'function') onAttempt(attempt);
+            const result = await callChatCompletions({ profile, messages, llmSettings: cfg.llm, fetchImpl });
+            const cleaned = cleanLlmOutput(result.content);
+            const valid = validateGeneratedPrompt(cleaned);
+            if (!valid.ok) throw new Error(`${valid.error}（finish_reason=${result.finishReason || 'unknown'}）`);
+            if (cfg.cache && cacheKey) {
+                promptCache.set(cacheKey, valid.prompt);
+                if (promptCache.size > 300) {
+                    const firstKey = promptCache.keys().next().value;
+                    promptCache.delete(firstKey);
+                }
+            }
+            return { prompt: valid.prompt, cached: false, attempts: attempt, finishReason: result.finishReason };
+        } catch (error) {
+            lastError = error;
+            if (attempt < attempts) await sleep(500 * attempt);
+        }
+    }
+    throw lastError || new Error('LLM 提示词生成失败');
+}
+
+export function clearPromptCache() {
+    promptCache.clear();
+}
+
+export function getPendingPromptCacheSize() {
+    return promptCache.size;
+}
+
+function getMessageElement(messageId) {
+    if (typeof document === 'undefined') return null;
+    const id = String(messageId ?? '');
+    try {
+        return document.querySelector(`#chat .mes[mesid="${CSS.escape(id)}"]`)
+            || document.querySelector(`.mes[mesid="${CSS.escape(id)}"]`);
+    } catch {
+        return null;
+    }
+}
+
+function getPendingButtons(messageEl) {
+    if (!messageEl) return [];
+    return Array.from(messageEl.querySelectorAll('button.image-tag-button')).filter((button) => {
+        const link = String(button.dataset?.link || button.dataset?.imageTag || '');
+        return link === PENDING_PLACEHOLDER || link.includes('SIR_IMGTHINK_PENDING');
+    });
+}
+
+function syncRenderedMessage(ctx, messageId, message) {
+    if (typeof document === 'undefined') return false;
+    const messageEl = getMessageElement(messageId);
+    if (!messageEl) return false;
+    try {
+        const textEl = messageEl.querySelector('.mes_text');
+        if (typeof ctx.updateMessageBlock === 'function') {
+            ctx.updateMessageBlock(messageId, message);
+            // Let st-chatu8's next placeholder pass (e.g. its 80ms post-
+            // GENERATION_ENDED retry) re-scan the freshly rendered DOM
+            // instead of early-returning on its "already processed" flag.
+            if (textEl?.dataset) {
+                delete textEl.dataset.chatu8Processed;
+                delete textEl.dataset.chatu8ContentLength;
+            }
+            return true;
+        }
+        if (typeof ctx.messageFormatting === 'function') {
+            if (!textEl) return false;
+            textEl.innerHTML = ctx.messageFormatting(
+                String(message.mes ?? ''),
+                String(message.name ?? message?.extra?.name ?? ''),
+                Boolean(message.is_system),
+                Boolean(message.is_user),
+                messageId,
+                {},
+                false,
+            );
+            if (textEl.dataset) {
+                delete textEl.dataset.chatu8Processed;
+                delete textEl.dataset.chatu8ContentLength;
+            }
+            return true;
+        }
+    } catch (error) {
+        console.warn('[st-image-router] 同步消息 DOM 失败：', error);
+    }
+    return false;
+}
+
+/**
+ * st-chatu8 dedupes native image buttons by normalized data-link. When one
+ * assistant message contains several blocks sharing the literal placeholder
+ * token it only creates one button and drops the other blocks' text. Renumber
+ * duplicate pending tokens in the raw message and the already-rendered DOM so
+ * the host's own placeholder scan creates one button per block.
+ */
+function preparePendingPlaceholderTokens(ctx, messageId) {
+    const message = ctx?.chat?.[messageId];
+    if (!message || typeof message.mes !== 'string' || message.is_user || message.is_system) {
+        return { changed: false, count: 0 };
+    }
+    const normalized = ensureUniquePendingTokens(message.mes);
+    if (!normalized.changed) {
+        // Fresh generations already have host-created buttons here; after a
+        // chat reload (or a partial legacy state) the pending text can exist
+        // in the DOM without buttons. Ask st-chatu8 to rescan in that case.
+        if (normalized.count > 0) {
+            const messageEl = getMessageElement(messageId);
+            if (messageEl && getPendingButtons(messageEl).length < normalized.count) {
+                try {
+                    const emitted = ctx?.eventSource?.emit?.('js_generation_ended', '');
+                    if (emitted && typeof emitted.catch === 'function') {
+                        emitted.catch((error) => console.warn('[st-image-router] 宿主重扫占位符事件异常：', error));
+                    }
+                } catch (error) {
+                    console.warn('[st-image-router] 请求宿主重扫占位符失败：', error);
+                }
+            }
+        }
+        return normalized;
+    }
+    message.mes = normalized.text;
+    try {
+        if (Array.isArray(message.swipes) && message.swipes.length > 0) {
+            const swipeId = Number(message.swipe_id ?? 0);
+            if (Number.isInteger(swipeId) && swipeId >= 0 && swipeId < message.swipes.length) {
+                message.swipes[swipeId] = message.mes;
+            }
+        }
+    } catch { /* ignore */ }
+    const domUpdated = syncRenderedMessage(ctx, messageId, message);
+    console.info(`[st-image-router] 已为消息 ${messageId} 的 ${normalized.count} 个待处理占位符分配唯一编号（DOM ${domUpdated ? '已同步' : '未渲染'}）`);
+    if (domUpdated) {
+        try {
+            // st-chatu8 listens to this completion event and immediately
+            // re-runs its placeholder button scan (auto-click stays off).
+            const emitted = ctx?.eventSource?.emit?.('js_generation_ended', '');
+            if (emitted && typeof emitted.catch === 'function') {
+                emitted.catch((error) => console.warn('[st-image-router] 宿主重扫占位符事件异常：', error));
+            }
+        } catch (error) {
+            console.warn('[st-image-router] 请求宿主重扫占位符失败：', error);
+        }
+    }
+    return { ...normalized, domUpdated };
+}
+
+async function waitForMessageAndButtons(messageId, expected, timeoutMs = 20000) {
+    const started = Date.now();
+    let messageEl = null;
+    let buttons = [];
+    while (Date.now() - started < timeoutMs) {
+        messageEl = getMessageElement(messageId);
+        if (messageEl) {
+            buttons = getPendingButtons(messageEl);
+            if (buttons.length >= expected) return { messageEl, buttons };
+        }
+        await sleep(120);
+    }
+    return { messageEl, buttons };
+}
+
+function log(ctx, entry) {
+    try {
+        const cfg = ctx?.extensionSettings?.[SETTINGS_KEY];
+        if (!cfg) return;
+        appendAdapterLog(cfg, entry);
+        ctx?.saveSettingsDebounced?.();
+        if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+            document.dispatchEvent(new CustomEvent(ROUTE_EVENT, { detail: { record: entry } }));
+        }
+    } catch (error) {
+        console.warn('[st-image-router] 写日志失败：', error);
+    }
+}
+
+function preview(text, max = 110) {
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim();
+    return clean.length > max ? `${clean.slice(0, max)}…` : clean;
+}
+
+function disableButton(button, label) {
+    if (!button) return;
+    button.disabled = true;
+    button.dataset.sirManaged = '1';
+    button.dataset.sirFailed = '1';
+    button.textContent = label;
+}
+
+function findLatestAssistantMessageId(ctx) {
+    const chat = ctx?.chat;
+    if (!Array.isArray(chat)) return -1;
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+        if (!chat[i]?.is_user && !chat[i]?.is_system) return i;
+    }
+    return -1;
+}
+
+/**
+ * Process one assistant message. Exposed for tests / manual retry.
+ * options: { force?: boolean, ctxOverride?: object, fetchImpl?: function, skipSave?: boolean }
+ */
+export async function processMessage(messageId, options = {}) {
+    const ctx = options.ctxOverride || getCtx();
+    if (!ctx) return { ok: false, skipped: 'no-context' };
+    const cfg = normalizeAdapterSettings(ctx.extensionSettings?.[SETTINGS_KEY] || {});
+    if (!cfg.enabled) return { ok: false, skipped: 'disabled' };
+    const message = ctx.chat?.[messageId];
+    if (!message || typeof message.mes !== 'string' || message.is_user || message.is_system) {
+        return { ok: false, skipped: 'not-assistant-message' };
+    }
+    const chatId = String(ctx.chatId || '');
+    const scopeKey = `${chatId}:${messageId}:${hashText(message.mes)}`;
+    if (inFlightMessages.has(scopeKey)) return { ok: false, skipped: 'in-flight' };
+    if (!options.force && attemptedMessages.has(scopeKey)) return { ok: false, skipped: 'already-attempted' };
+
+    const allBlocks = parseImageBlocks(message.mes);
+    const blocks = allBlocks.filter((block) => block.hasPlaceholder);
+    if (blocks.length === 0) return { ok: false, skipped: 'no-pending-imgthink-blocks' };
+    const pendingTokens = findPendingPlaceholders(message.mes);
+    if (pendingTokens.length > 1 && new Set(pendingTokens.map((entry) => entry.token)).size < pendingTokens.length) {
+        const duplicateError = `检测到 ${pendingTokens.length} 个旧版重复占位符（st-chatu8 只会生成 1 个按钮），请重新生成/重roll这条回复以应用唯一编号`;
+        log(ctx, {
+            messageId,
+            stage: 'process',
+            status: 'error',
+            message: `处理消息失败：${duplicateError}`,
+        });
+        toast('error', `imgthink 适配器：${duplicateError}`);
+        return { ok: false, skipped: 'duplicate-legacy-placeholders', error: duplicateError };
+    }
+
+    inFlightMessages.add(scopeKey);
+    attemptedMessages.add(scopeKey);
+    if (attemptedMessages.size > 400) attemptedMessages.clear();
+    const summary = { ok: true, messageId, chatId, blocks: blocks.length, ready: 0, unmatched: 0, failed: 0, results: [] };
+    try {
+        const { messageEl, buttons } = await waitForMessageAndButtons(messageId, blocks.length);
+        if (!messageEl || buttons.length < blocks.length) {
+            throw new Error(`等待 st-chatu8 图片占位按钮超时（需要 ${blocks.length} 个，只找到 ${buttons.length} 个；请确认占位符已编号去重且 st-chatu8 正常加载，必要时重新生成该回复）`);
+        }
+
+        let profileInfo;
+        try {
+            profileInfo = getProfile(ctx, cfg.llm.profile);
+        } catch (error) {
+            for (let i = 0; i < blocks.length; i += 1) disableButton(buttons[i], 'LLM 配置不可用');
+            throw error;
+        }
+
+        const results = new Array(blocks.length).fill(null);
+        let cursor = 0;
+        const worker = async () => {
+            while (cursor < blocks.length) {
+                const localIndex = cursor;
+                cursor += 1;
+                const block = blocks[localIndex];
+                const button = buttons[localIndex];
+                const baseLog = {
+                    messageId,
+                    blockIndex: block.index,
+                    localIndex,
+                    source: 'imgthink-adapter',
+                };
+                try {
+                    const style = extractStyleText(block.imgthink, cfg.matchFields);
+                    if (!style.text) {
+                        results[localIndex] = { status: 'unmatched', reason: 'no-style-fields', style };
+                        summary.unmatched += 1;
+                        disableButton(button, '未找到风格字段');
+                        log(ctx, {
+                            ...baseLog,
+                            stage: 'match',
+                            status: 'unmatched',
+                            message: `imgthink 中未找到匹配字段（${cfg.matchFields.join('、') || '整段 imgthink'}）`,
+                        });
+                        summary.results.push(results[localIndex]);
+                        continue;
+                    }
+                    const matched = matchRules(cfg.rules, style.text);
+                    if (!matched) {
+                        results[localIndex] = { status: 'unmatched', reason: 'no-rule', styleText: style.text };
+                        summary.unmatched += 1;
+                        disableButton(button, '未匹配规则');
+                        log(ctx, {
+                            ...baseLog,
+                            stage: 'match',
+                            status: 'unmatched',
+                            message: `风格字段「${preview(style.text, 80)}」未命中任何启用规则`,
+                        });
+                        summary.results.push(results[localIndex]);
+                        continue;
+                    }
+                    const { rule } = matched;
+                    log(ctx, {
+                        ...baseLog,
+                        stage: 'match',
+                        status: 'matched',
+                        ruleId: rule.id,
+                        ruleName: rule.name,
+                        matchedBy: matched.matchedBy,
+                        token: matched.token,
+                        targetProfile: rule.targetProfile,
+                        message: `规则匹配成功，开始调用 LLM 改写提示词`,
+                    });
+                    button.dataset.sirRewriting = '1';
+                    button.textContent = '生成提示词中…';
+                    const cacheKey = makeCacheKey({
+                        chatId,
+                        messageId,
+                        blockIndex: block.index,
+                        rule,
+                        imgthink: block.imgthink,
+                    });
+                    const generated = await generatePromptForRule({
+                        rule,
+                        imgthink: block.imgthink,
+                        profile: profileInfo.profile,
+                        settings: cfg,
+                        fetchImpl: options.fetchImpl || globalThis.fetch,
+                        cacheKey,
+                        useCache: true,
+                        onAttempt: (attempt) => {
+                            log(ctx, {
+                                ...baseLog,
+                                stage: 'llm',
+                                status: 'info',
+                                ruleName: rule.name,
+                                matchedBy: matched.matchedBy,
+                                token: matched.token,
+                                targetProfile: rule.targetProfile,
+                                message: `调用 LLM（第 ${attempt} 次）…`,
+                            });
+                        },
+                    });
+                    results[localIndex] = {
+                        status: 'ready',
+                        rule,
+                        matchedBy: matched.matchedBy,
+                        token: matched.token,
+                        styleText: style.text,
+                        prompt: generated.prompt,
+                        cached: generated.cached,
+                    };
+                    summary.ready += 1;
+                    log(ctx, {
+                        ...baseLog,
+                        stage: 'llm',
+                        status: 'success',
+                        ruleId: rule.id,
+                        ruleName: rule.name,
+                        matchedBy: matched.matchedBy,
+                        token: matched.token,
+                        targetProfile: rule.targetProfile,
+                        promptPreview: preview(generated.prompt, 140),
+                        message: generated.cached ? '命中提示词缓存，准备交给本体生图' : `LLM 改写完成（${generated.prompt.length} 字符），准备交给本体生图`,
+                    });
+                } catch (error) {
+                    results[localIndex] = { status: 'failed', error: String(error?.message || error) };
+                    summary.failed += 1;
+                    disableButton(button, '提示词失败');
+                    log(ctx, {
+                        ...baseLog,
+                        stage: 'llm',
+                        status: 'error',
+                        message: `提示词生成失败：${error?.message || error}`,
+                    });
+                }
+                summary.results.push(results[localIndex]);
+            }
+        };
+        const workerCount = Math.max(1, Math.min(cfg.concurrency, blocks.length));
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+        const promptMap = new Map();
+        for (let i = 0; i < blocks.length; i += 1) {
+            const result = results[i];
+            if (result?.status === 'ready' && result.prompt) promptMap.set(blocks[i].pendingIndex, result.prompt);
+        }
+        if (promptMap.size === 0) {
+            summary.ok = false;
+            summary.error = '没有可用的提示词结果';
+            return summary;
+        }
+
+        // Persist rewritten prompt into raw chat text BEFORE clicking buttons.
+        // This is what lets st-chatu8's native cache/find-image flow recognize the
+        // generated image after reloading the chat.
+        const replaced = replacePendingPlaceholders(message.mes, promptMap);
+        ctx.chat[messageId].mes = replaced.text;
+        if (!options.skipSave) {
+            try {
+                if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+                else if (typeof ctx.saveChatConditional === 'function') await ctx.saveChatConditional();
+            } catch (error) {
+                console.warn('[st-image-router] 保存聊天失败：', error);
+            }
+        }
+
+        // Update native buttons and click them in order. Interceptor will render
+        // each target profile based on the pending route registered here.
+        for (let i = 0; i < blocks.length; i += 1) {
+            const result = results[i];
+            if (result?.status !== 'ready') continue;
+            const block = blocks[i];
+            const button = buttons[i];
+            if (!button || !button.isConnected) {
+                summary.failed += 1;
+                log(ctx, {
+                    messageId,
+                    blockIndex: block.index,
+                    localIndex: i,
+                    stage: 'dispatch',
+                    status: 'error',
+                    ruleName: result.rule.name,
+                    targetProfile: result.rule.targetProfile,
+                    message: '图片按钮已不在页面中，无法触发本体生图',
+                });
+                continue;
+            }
+            button.disabled = false;
+            button.dataset.link = result.prompt;
+            button.dataset.imageTag = result.prompt;
+            button.dataset.sirManaged = '1';
+            button.dataset.sirRule = result.rule.id;
+            delete button.dataset.sirRewriting;
+            button.textContent = '生成图片';
+            registerPendingRoute({
+                prompt: result.prompt,
+                targetProfile: result.rule.targetProfile,
+                model: resolveTargetModel(ctx?.extensionSettings?.['st-chatu8'], result.rule.targetProfile),
+                ruleId: result.rule.id,
+                ruleName: result.rule.name,
+                matchedBy: result.matchedBy,
+                token: result.token,
+                messageId,
+                blockIndex: block.index,
+                chatId,
+            });
+            try {
+                button.click();
+            } catch (error) {
+                summary.failed += 1;
+                log(ctx, {
+                    messageId,
+                    blockIndex: block.index,
+                    localIndex: i,
+                    stage: 'dispatch',
+                    status: 'error',
+                    ruleName: result.rule.name,
+                    targetProfile: result.rule.targetProfile,
+                    message: `触发本体生图按钮失败：${error?.message || error}`,
+                });
+            }
+            await sleep(40);
+        }
+        const successCount = summary.ready - summary.failed;
+        summary.ok = successCount > 0;
+        toast(successCount > 0 ? 'success' : 'error', successCount > 0
+            ? `imgthink 适配器已改写 ${successCount} 张图的提示词并交给智绘姬生图`
+            : 'imgthink 适配器没有成功改写任何图片提示词');
+        return summary;
+    } catch (error) {
+        summary.ok = false;
+        summary.error = String(error?.message || error);
+        log(ctx, {
+            messageId,
+            stage: 'process',
+            status: 'error',
+            message: `处理消息失败：${summary.error}`,
+        });
+        toast('error', `imgthink 适配器：${summary.error}`);
+        return summary;
+    } finally {
+        inFlightMessages.delete(scopeKey);
+    }
+}
+
+function scheduleMessage(messageId, delay = 120) {
+    const id = Number(messageId);
+    if (!Number.isFinite(id)) return;
+    if (scheduledTimers.has(id)) clearTimeout(scheduledTimers.get(id));
+    scheduledTimers.set(id, setTimeout(() => {
+        scheduledTimers.delete(id);
+        processMessage(id).catch((error) => console.warn('[st-image-router] 自动处理异常：', error));
+    }, delay));
+}
+
+function scheduleLatestAssistant(delay = 500) {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const id = findLatestAssistantMessageId(ctx);
+    if (id >= 0) scheduleMessage(id, delay);
+}
+
+function scanRecentMessages() {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const chat = ctx.chat || [];
+    for (let i = Math.max(0, chat.length - 6); i < chat.length; i += 1) {
+        if (chat[i]?.is_user || chat[i]?.is_system) continue;
+        if (typeof chat[i]?.mes === 'string' && findPendingPlaceholders(chat[i].mes).length > 0) {
+            preparePendingPlaceholderTokens(ctx, i);
+            scheduleMessage(i, 200);
+        }
+    }
+}
+
+export function installPromptAdapterEngine(win = globalThis) {
+    if (booted) return true;
+    booted = true;
+    const bind = () => {
+        const ctx = getCtx();
+        if (!ctx) return false;
+        if (listenersBound) return true;
+        const es = ctx.eventSource;
+        const et = ctx.eventTypes || {};
+        if (!es || typeof es.on !== 'function') return false;
+        listenersBound = true;
+        const onMessage = (id) => {
+            preparePendingPlaceholderTokens(ctx, id);
+            scheduleMessage(id, 160);
+        };
+        es.on(et.MESSAGE_RECEIVED || 'message_received', onMessage);
+        es.on(et.CHARACTER_MESSAGE_RENDERED || 'character_message_rendered', onMessage);
+        es.on(et.MESSAGE_SWIPED || 'message_swiped', (id) => {
+            const targetId = id ?? findLatestAssistantMessageId(ctx);
+            preparePendingPlaceholderTokens(ctx, targetId);
+            scheduleMessage(targetId, 250);
+        });
+        es.on(et.MESSAGE_EDITED || 'message_edited', (id) => {
+            preparePendingPlaceholderTokens(ctx, id);
+            scheduleMessage(id, 250);
+        });
+        es.on(et.GENERATION_ENDED || 'generation_ended', () => {
+            // In streaming mode SillyTavern emits GENERATION_ENDED right
+            // before MESSAGE_RECEIVED; st-chatu8 re-scans placeholders 80ms
+            // after this event. Normalize here so its retry sees unique
+            // tokens regardless of listener ordering.
+            const latestId = findLatestAssistantMessageId(ctx);
+            if (latestId >= 0) preparePendingPlaceholderTokens(ctx, latestId);
+            scheduleLatestAssistant(450);
+        });
+        es.on(et.CHAT_CHANGED || 'chat_changed', () => setTimeout(scanRecentMessages, 900));
+
+        if (!clickGuardBound && typeof document !== 'undefined') {
+            clickGuardBound = true;
+            document.addEventListener('click', (event) => {
+                const target = event.target;
+                if (!target || typeof target.closest !== 'function') return;
+                const button = target.closest('button.image-tag-button');
+                if (!button) return;
+                const link = String(button.dataset?.link || '');
+                if (link.includes(PENDING_PLACEHOLDER) || link.includes('SIR_IMGTHINK_PENDING') || button.dataset?.sirRewriting === '1') {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                    event.stopPropagation();
+                    toast('info', 'imgthink 适配器正在改写提示词，请稍候…');
+                }
+            }, true);
+        }
+        setTimeout(scanRecentMessages, 1300);
+        console.info('[st-image-router] imgthink 适配器引擎已启动');
+        return true;
+    };
+    if (!bind()) {
+        let tries = 0;
+        const timer = setInterval(() => {
+            if (bind() || ++tries > 40) clearInterval(timer);
+        }, 250);
+    }
+    return true;
+}
+
+/** Test a pasted imgthink against current settings (used by the UI rule tester). */
+export async function testImgthinkWithLlm({ imgthink, ctxOverride = null, fetchImpl = globalThis.fetch }) {
+    const ctx = ctxOverride || getCtx();
+    if (!ctx) return { ok: false, error: 'SillyTavern context 不可用' };
+    const cfg = normalizeAdapterSettings(ctx.extensionSettings?.[SETTINGS_KEY] || {});
+    const style = extractStyleText(imgthink, cfg.matchFields);
+    if (!style.text) {
+        return { ok: false, error: `imgthink 中没有找到匹配字段：${cfg.matchFields.join('、') || '（整段）'}`, style };
+    }
+    const matched = matchRules(cfg.rules, style.text);
+    if (!matched) {
+        return { ok: false, error: `风格字段「${preview(style.text, 80)}」没有命中任何启用规则`, style, matched: null };
+    }
+    try {
+        const { profile } = getProfile(ctx, cfg.llm.profile);
+        const started = Date.now();
+        const generated = await generatePromptForRule({
+            rule: matched.rule,
+            imgthink,
+            profile,
+            settings: cfg,
+            fetchImpl,
+            useCache: false,
+        });
+        return {
+            ok: true,
+            style,
+            rule: { id: matched.rule.id, name: matched.rule.name, targetProfile: matched.rule.targetProfile },
+            matchedBy: matched.matchedBy,
+            token: matched.token,
+            prompt: generated.prompt,
+            elapsedMs: Date.now() - started,
+            attempts: generated.attempts,
+            finishReason: generated.finishReason,
+        };
+    } catch (error) {
+        return { ok: false, error: String(error?.message || error), style, rule: matched.rule, matchedBy: matched.matchedBy, token: matched.token };
+    }
+}
+
+export const __engineTest__ = {
+    getPendingPromptCacheSize,
+    clearPromptCache,
+    getPendingRoutes,
+};

@@ -1,0 +1,17 @@
+# dependencies
+node_modules/
+
+# logs / local state
+*.log
+npm-debug.log*
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# local backups
+*.bak
+*.orig
+.sir-patch-backup/
