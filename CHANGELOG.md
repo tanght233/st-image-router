@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.5 — 2026-12-23
+
+- 修复「目标 ComfyUI 档案」下拉标签：不再读取 st-chatu8 档案里可能过期/占位的 `MODEL_NAME`，改为从档案 `worker` 工作流 JSON 解析实际主模型（与 `resolveTargetModel` 一致）；过滤「连接后选择」占位文字。
+- 现在修改/替换档案工作流后，下拉显示真实模型：如 `qwen — Qwen\qwen_image_2.1_int8_convrot.safetensors`、`20_Anima_基础_turbo8步 — anima-base-v1.0.safetensors`。
+
 ## 2.0.4 — 2026-12-23
 
 - 界面美化：样式作用域限定在 `#st-chatu8-tab-image-router`，颜色 / 圆角 / 字体改用 st-chatu8 主题变量，随智绘姬主题自动同步。

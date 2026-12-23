@@ -13,6 +13,7 @@ import {
     escapeRegExp,
 } from './adapter.js';
 import { testImgthinkWithLlm } from './engine.js';
+import { resolveTargetModel } from './workflow.js';
 
 const NAV_TAB_ID = 'image-router';
 const PANE_ID = 'st-chatu8-tab-image-router';
@@ -59,9 +60,13 @@ function persist(ctx, nextSettings) {
 function profileOptions(st, selected) {
     const profiles = st?.comfyui_profiles || {};
     const items = Object.keys(profiles).map((id) => {
-        const p = profiles[id];
-        const model = p?.MODEL_NAME ? ` — ${p.MODEL_NAME}` : '';
-        return { value: id, label: `${id}${model}` };
+        // Prefer the model actually baked into the profile's workflow JSON;
+        // st-chatu8's profile.MODEL_NAME is often a stale/placeholder field
+        // after the user switches/replaces the workflow preset.
+        const resolved = String(resolveTargetModel(st, id) || '').trim();
+        const model = resolved && resolved !== '连接后选择' ? resolved : '';
+        const label = model ? `${id} — ${model}` : id;
+        return { value: id, label };
     });
     if (!selected) items.unshift({ value: '', label: '— 请选择 ComfyUI 档案 —' });
     else if (!items.some((item) => item.value === selected)) items.push({ value: selected, label: `${selected}（当前设置中已不存在）` });
@@ -567,6 +572,7 @@ export const __test__ = {
     ensureInjected,
     switchToPane,
     renderPane,
+    profileOptions,
     NAV_TAB_ID,
     PANE_ID,
 };
