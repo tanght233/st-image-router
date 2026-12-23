@@ -11,6 +11,8 @@ import {
     parseLineList,
     normalizeRule,
     escapeRegExp,
+    serializeRuleSet,
+    parseImportedRuleSet,
 } from './adapter.js';
 import { testImgthinkWithLlm } from './engine.js';
 import { resolveTargetModel } from './workflow.js';
@@ -48,6 +50,32 @@ function getSettings(ctx) {
         ctx.extensionSettings[SETTINGS_KEY] = createDefaultAdapterSettings();
     }
     return normalizeAdapterSettings(ctx.extensionSettings[SETTINGS_KEY]);
+}
+
+function toast(type, message) {
+    try { globalThis.toastr?.[type]?.(message); } catch { /* ignore */ }
+}
+
+function getActiveRuleSet(cfg) {
+    const sets = Array.isArray(cfg?.ruleSets) ? cfg.ruleSets : [];
+    return sets.find((set) => set.id === cfg.activeRuleSetId) || sets[0] || null;
+}
+
+function ruleSetOptions(cfg) {
+    const sets = Array.isArray(cfg?.ruleSets) ? cfg.ruleSets : [];
+    return sets.map((set) => (
+        `<option value="${escapeHtml(set.id)}"${set.id === cfg.activeRuleSetId ? ' selected' : ''}>${escapeHtml(set.name || '未命名规则集')} (${(set.rules || []).length})</option>`
+    )).join('');
+}
+
+function makeUniqueRuleSetName(cfg, baseName) {
+    const desired = String(baseName || '新规则集').trim() || '新规则集';
+    const names = new Set((cfg.ruleSets || []).map((set) => String(set.name || '').trim()));
+    if (!names.has(desired)) return desired;
+    let n = 2;
+    let candidate = `${desired} ${n}`;
+    while (names.has(candidate)) { n += 1; candidate = `${desired} ${n}`; }
+    return candidate;
 }
 
 function persist(ctx, nextSettings) {
@@ -181,6 +209,7 @@ function buildPaneHtml(ctx) {
     const hostAuto = st?.autoLLMImageGen === true || st?.autoLLMImageGen === 'true';
     const hostClick = st?.zidongdianji === true || st?.zidongdianji === 'true' || st?.zidongdianji2 === true || st?.zidongdianji2 === 'true';
     const sortedRules = cfg.rules;
+    const activeRuleSet = getActiveRuleSet(cfg);
     return `
     <div class="sir2-wrap">
       <div class="sir2-hero">
@@ -249,7 +278,21 @@ function buildPaneHtml(ctx) {
           <div class="sir2-section-heading"><span class="sir2-section-icon" aria-hidden="true">⇄</span><h4>链接规则<span class="sir2-count">${sortedRules.length}</span></h4></div>
           <button type="button" class="sir2-btn sir2-btn-primary" id="sir2-add-rule">＋ 新增规则</button>
         </div>
-        <div class="sir2-hint">关键词/正则只匹配上方“匹配字段”；按优先级从高到低取第一条命中的启用规则。提示词规则会原样作为 LLM 的 system prompt。</div>
+        <div class="sir2-hint">规则集可新建、切换、导入 / 导出（JSON）；每个规则集内保存一组链接规则。关键词/正则只匹配上方“匹配字段”，按优先级从高到低取第一条命中的启用规则；提示词规则会原样作为 LLM 的 system prompt。</div>
+        <div class="sir2-ruleset-bar">
+          <label class="sir2-ruleset-pick">
+            <span class="sir2-ruleset-label">规则集</span>
+            <select id="sir2-ruleset-select" title="切换当前规则集">${ruleSetOptions(cfg)}</select>
+          </label>
+          <input type="text" id="sir2-ruleset-name" class="sir2-ruleset-name" value="${escapeHtml(activeRuleSet?.name || '')}" placeholder="当前规则集名称" aria-label="当前规则集名称" title="修改当前规则集名称">
+          <div class="sir2-ruleset-actions">
+            <button type="button" class="sir2-btn sir2-btn-sm" id="sir2-ruleset-add" title="新建一个规则集">＋ 新建</button>
+            <button type="button" class="sir2-btn sir2-btn-sm sir2-btn-danger" id="sir2-ruleset-delete" title="删除当前规则集">删除</button>
+            <button type="button" class="sir2-btn sir2-btn-sm" id="sir2-ruleset-import" title="从 JSON 文件导入规则集">导入</button>
+            <button type="button" class="sir2-btn sir2-btn-sm" id="sir2-ruleset-export" title="导出当前规则集为 JSON 文件">导出</button>
+            <input type="file" id="sir2-ruleset-file" accept=".json,application/json" hidden>
+          </div>
+        </div>
         <div id="sir2-rules">${sortedRules.map((rule, index) => ruleHtml(rule, index)).join('') || '<div class="sir2-empty">还没有规则，点击“新增规则”开始配置。</div>'}</div>
       </section>
 
@@ -359,7 +402,8 @@ function addRule() {
 function deleteRule(id) {
     const ctx = getCtx();
     const cfg = getSettings(ctx);
-    cfg.rules = cfg.rules.filter((rule) => rule.id !== id);
+    const idx = cfg.rules.findIndex((rule) => rule.id === id);
+    if (idx >= 0) cfg.rules.splice(idx, 1);
     expandedRuleIds.delete(id);
     persist(ctx, cfg);
     renderPane();
@@ -382,6 +426,130 @@ function toggleRule(id) {
     if (expandedRuleIds.has(id)) expandedRuleIds.delete(id);
     else expandedRuleIds.add(id);
     renderPane();
+}
+
+function switchRuleSet(id) {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const cfg = getSettings(ctx);
+    if (!Array.isArray(cfg.ruleSets) || !cfg.ruleSets.some((set) => set.id === id) || cfg.activeRuleSetId === id) return;
+    cfg.activeRuleSetId = id;
+    expandedRuleIds.clear();
+    persist(ctx, cfg);
+    renderPane();
+}
+
+function renameRuleSet(name) {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const cfg = getSettings(ctx);
+    const activeSet = getActiveRuleSet(cfg);
+    if (!activeSet) return;
+    activeSet.name = String(name || '').trim() || '未命名规则集';
+    persist(ctx, cfg);
+    const option = Array.from(paneRef?.querySelectorAll('#sir2-ruleset-select option') || [])
+        .find((item) => item.value === activeSet.id);
+    if (option) option.textContent = `${activeSet.name} (${activeSet.rules.length})`;
+}
+
+function addRuleSet() {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const cfg = getSettings(ctx);
+    const blankRule = normalizeRule({
+        id: makeId('rule'),
+        name: '',
+        enabled: true,
+        priority: 100,
+        keywords: [],
+        regex: [],
+        targetProfile: '',
+        promptRule: '',
+    }, 0);
+    const newSet = {
+        id: makeId('set'),
+        name: makeUniqueRuleSetName(cfg, '新规则集'),
+        rules: [blankRule],
+    };
+    cfg.ruleSets.push(newSet);
+    cfg.activeRuleSetId = newSet.id;
+    expandedRuleIds.clear();
+    expandedRuleIds.add(blankRule.id);
+    persist(ctx, cfg);
+    renderPane();
+    toast('success', `已新建规则集「${newSet.name}」`);
+}
+
+function deleteRuleSet() {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const cfg = getSettings(ctx);
+    if (cfg.ruleSets.length <= 1) {
+        toast('info', '至少保留一个规则集');
+        return;
+    }
+    const activeSet = getActiveRuleSet(cfg);
+    if (!activeSet) return;
+    if (typeof globalThis.confirm === 'function' && !globalThis.confirm(`删除规则集「${activeSet.name}」及其中的 ${activeSet.rules.length} 条规则？`)) return;
+    cfg.ruleSets = cfg.ruleSets.filter((set) => set.id !== activeSet.id);
+    cfg.activeRuleSetId = cfg.ruleSets[0].id;
+    expandedRuleIds.clear();
+    persist(ctx, cfg);
+    renderPane();
+    toast('success', `已删除规则集「${activeSet.name}」`);
+}
+
+function exportRuleSet() {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const cfg = getSettings(ctx);
+    const activeSet = getActiveRuleSet(cfg);
+    if (!activeSet) return;
+    const payload = serializeRuleSet(activeSet);
+    const safeName = String(activeSet.name || 'ruleset').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 60) || 'ruleset';
+    try {
+        const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeName}.json`;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 1000);
+        toast('success', `已导出规则集「${activeSet.name}」（${payload.rules.length} 条规则）`);
+    } catch (error) {
+        toast('error', `导出失败：${error?.message || error}`);
+    }
+}
+
+async function importRuleSetFile(file) {
+    const ctx = getCtx();
+    if (!ctx || !file) return;
+    try {
+        if (Number(file.size || 0) > 2 * 1024 * 1024) {
+            toast('error', '导入失败：规则集文件超过 2MB');
+            return;
+        }
+        const text = await file.text();
+        const parsed = parseImportedRuleSet(text);
+        if (!parsed.ok) {
+            toast('error', `导入失败：${parsed.error}`);
+            return;
+        }
+        const cfg = getSettings(ctx);
+        const imported = parsed.ruleSet;
+        imported.name = makeUniqueRuleSetName(cfg, imported.name || '导入规则集');
+        cfg.ruleSets.push(imported);
+        cfg.activeRuleSetId = imported.id;
+        expandedRuleIds.clear();
+        persist(ctx, cfg);
+        renderPane();
+        toast('success', `已导入规则集「${imported.name}」（${imported.rules.length} 条规则）`);
+    } catch (error) {
+        toast('error', `导入失败：${error?.message || error}`);
+    }
 }
 
 function clearLogs() {
@@ -519,19 +687,33 @@ function bindPaneEvents(pane) {
     pane.addEventListener('input', (event) => {
         const target = event.target;
         if (!(target instanceof Element)) return;
-        if (target.dataset?.global) setGlobalField(target);
+        if (target.id === 'sir2-ruleset-name') renameRuleSet(target.value);
+        else if (target.dataset?.global) setGlobalField(target);
         else if (target.dataset?.ruleField) setRuleField(target);
     });
     pane.addEventListener('change', (event) => {
         const target = event.target;
         if (!(target instanceof Element)) return;
-        if (target.dataset?.global) setGlobalField(target);
+        if (target.id === 'sir2-ruleset-select') switchRuleSet(target.value);
+        else if (target.id === 'sir2-ruleset-file') {
+            const file = target.files && target.files[0];
+            importRuleSetFile(file).finally(() => { target.value = ''; });
+        }
+        else if (target.dataset?.global) setGlobalField(target);
         else if (target.dataset?.ruleField) setRuleField(target);
     });
     pane.addEventListener('click', (event) => {
         const target = event.target;
         if (!(target instanceof Element)) return;
         if (target.closest('#sir2-add-rule')) { event.preventDefault(); addRule(); return; }
+        if (target.closest('#sir2-ruleset-add')) { event.preventDefault(); addRuleSet(); return; }
+        if (target.closest('#sir2-ruleset-delete')) { event.preventDefault(); deleteRuleSet(); return; }
+        if (target.closest('#sir2-ruleset-import')) {
+            event.preventDefault();
+            paneRef?.querySelector('#sir2-ruleset-file')?.click();
+            return;
+        }
+        if (target.closest('#sir2-ruleset-export')) { event.preventDefault(); exportRuleSet(); return; }
         if (target.closest('#sir2-clear-logs')) { event.preventDefault(); clearLogs(); return; }
         if (target.closest('#sir2-host-off')) { event.preventDefault(); hostAutoClickOff(); return; }
         if (target.closest('#sir2-test-btn')) { event.preventDefault(); runTester(); return; }
@@ -573,6 +755,7 @@ export const __test__ = {
     switchToPane,
     renderPane,
     profileOptions,
+    ruleSetOptions,
     NAV_TAB_ID,
     PANE_ID,
 };

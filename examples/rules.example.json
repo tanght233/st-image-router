@@ -1,8 +1,11 @@
 {
+  "format": "st-image-router-ruleset",
+  "version": 1,
+  "name": "示例规则集",
   "rules": [
     {
       "name": "写实 → Krea2（英文自然语言）",
-      "enabled": true,
+      "enabled": false,
       "priority": 100,
       "keywords": [
         "写实"
@@ -31,11 +34,7 @@
       "enabled": true,
       "priority": 100,
       "keywords": [
-        "千问",
-        "Qwen",
-        "海报",
-        "中文排版",
-        "文字设计"
+        "写实"
       ],
       "regex": [],
       "targetProfile": "qwen",

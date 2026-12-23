@@ -15,6 +15,10 @@ import {
     ensureUniquePendingTokens,
     PENDING_PLACEHOLDER_PATTERN,
     replacePendingPlaceholders,
+    normalizeRuleSet,
+    serializeRuleSet,
+    parseImportedRuleSet,
+    RULE_SET_EXPORT_FORMAT,
     sanitizePromptForTag,
     buildLlmMessages,
     cleanLlmOutput,
@@ -284,4 +288,90 @@ test('appendAdapterLog appends and caps logs', () => {
     assert.equal(s.logs.at(-1).message, `m${MAX_LOGS + 9}`);
     assert.ok(s.logs[0].time > 0);
     assert.equal(parseLineList('a\r\nb\na\n\n').length, 2);
+});
+
+test('legacy flat rules migrate into a default rule set; rule sets stay selectable', () => {
+    const legacy = normalizeAdapterSettings({
+        rules: [
+            { name: '写实', keywords: ['写实'], targetProfile: 'krea2', promptRule: 'p1' },
+            { name: '动漫', keywords: ['动漫'], targetProfile: 'anima', promptRule: 'p2' },
+        ],
+    });
+    assert.equal(legacy.ruleSets.length, 1);
+    assert.equal(legacy.ruleSets[0].name, '默认规则集');
+    assert.equal(legacy.activeRuleSetId, legacy.ruleSets[0].id);
+    assert.equal(legacy.rules.length, 2);
+    assert.equal(legacy.rules, legacy.ruleSets[0].rules, 'cfg.rules aliases the active set rules array');
+    assert.equal(legacy.rules[1].targetProfile, 'anima');
+
+    const defaults = createDefaultAdapterSettings();
+    assert.equal(defaults.ruleSets.length, 1);
+    assert.equal(defaults.activeRuleSetId, defaults.ruleSets[0].id);
+    assert.equal(defaults.rules, defaults.ruleSets[0].rules);
+
+    const sets = normalizeAdapterSettings({
+        ruleSets: [
+            { id: 'set-a', name: 'A 集', rules: [{ name: 'real', keywords: ['写实'], promptRule: 'p' }] },
+            { id: 'set-b', name: 'B 集', rules: [{ name: 'anime', keywords: ['动漫'], promptRule: 'q' }] },
+        ],
+        activeRuleSetId: 'set-b',
+        rules: [{ name: 'ignored legacy', keywords: ['不该生效'] }],
+    });
+    assert.equal(sets.ruleSets.length, 2);
+    assert.equal(sets.activeRuleSetId, 'set-b');
+    assert.equal(sets.rules.length, 1);
+    assert.equal(sets.rules[0].name, 'anime', 'top-level legacy rules are ignored when ruleSets exist');
+    assert.equal(sets.rules, sets.ruleSets[1].rules);
+
+    const fallback = normalizeAdapterSettings({
+        ruleSets: [{ id: 'set-only', name: 'Only', rules: [] }],
+        activeRuleSetId: 'missing-id',
+    });
+    assert.equal(fallback.activeRuleSetId, 'set-only');
+    assert.equal(fallback.rules.length, 0);
+});
+
+test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and validation', () => {
+    const sourceSet = normalizeRuleSet({
+        id: 'set-src',
+        name: '我的规则集',
+        rules: [
+            { id: 'rule-a', name: '写实', enabled: true, priority: 120, keywords: ['写实', '真实'], regex: ['/photoreal/i'], targetProfile: 'krea2', promptRule: 'prompt A' },
+            { id: 'rule-b', name: '停用规则', enabled: false, priority: 50, keywords: ['停用'], targetProfile: 'anima', promptRule: 'prompt B' },
+        ],
+    });
+    const exported = serializeRuleSet(sourceSet);
+    assert.equal(exported.format, RULE_SET_EXPORT_FORMAT);
+    assert.equal(exported.version, 1);
+    assert.equal(exported.name, '我的规则集');
+    assert.equal(exported.rules.length, 2);
+    assert.equal(exported.rules[0].id, undefined, 'ids are not exported');
+    assert.deepEqual(exported.rules[0].keywords, ['写实', '真实']);
+
+    const parsed = parseImportedRuleSet(JSON.stringify(exported));
+    assert.equal(parsed.ok, true);
+    assert.notEqual(parsed.ruleSet.id, 'set-src');
+    assert.notEqual(parsed.ruleSet.id, 'rule-a');
+    assert.equal(parsed.ruleSet.name, '我的规则集');
+    assert.equal(parsed.ruleSet.rules.length, 2);
+    assert.equal(parsed.ruleSet.rules[0].name, '写实');
+    assert.equal(parsed.ruleSet.rules[0].priority, 120);
+    assert.equal(parsed.ruleSet.rules[0].enabled, true);
+    assert.equal(parsed.ruleSet.rules[1].enabled, false);
+    assert.deepEqual(parsed.ruleSet.rules[0].regex, ['/photoreal/i']);
+    assert.notEqual(parsed.ruleSet.rules[0].id, parsed.ruleSet.rules[1].id);
+
+    // Bare rules array and wrapped { rules } are also accepted.
+    const bareArray = parseImportedRuleSet(JSON.stringify([{ name: 'A', keywords: ['a'], promptRule: 'p' }]));
+    assert.equal(bareArray.ok, true);
+    assert.equal(bareArray.ruleSet.rules.length, 1);
+    assert.equal(bareArray.ruleSet.name, '导入规则集');
+    const wrappedRules = parseImportedRuleSet({ name: '包装', rules: [{ name: 'B', keywords: ['b'], promptRule: 'q' }] });
+    assert.equal(wrappedRules.ok, true);
+    assert.equal(wrappedRules.ruleSet.name, '包装');
+
+    assert.equal(parseImportedRuleSet('{not json').ok, false);
+    assert.equal(parseImportedRuleSet(JSON.stringify({ name: 'x' })).ok, false);
+    assert.equal(parseImportedRuleSet(JSON.stringify({ rules: [123] })).ok, false);
+    assert.equal(parseImportedRuleSet(null).ok, false);
 });

@@ -566,6 +566,58 @@
     gap: 12px;
 }
 
+/* ---------- 规则集工具栏 ---------- */
+#st-chatu8-tab-image-router .sir2-ruleset-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 9px 10px;
+    border: 1px solid var(--sir2-border);
+    border-radius: var(--sir2-radius);
+    background: var(--sir2-surface);
+}
+
+#st-chatu8-tab-image-router .sir2-ruleset-pick {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 260px;
+    min-width: 0;
+}
+
+#st-chatu8-tab-image-router .sir2-ruleset-label {
+    flex: 0 0 auto;
+    font-size: .84rem;
+    font-weight: 600;
+    color: var(--sir2-text);
+    white-space: nowrap;
+}
+
+#st-chatu8-tab-image-router #sir2-ruleset-select {
+    flex: 1 1 180px;
+    width: auto;
+    min-width: 120px;
+    padding: 6px 8px;
+    font-size: .86rem;
+}
+
+#st-chatu8-tab-image-router #sir2-ruleset-name {
+    flex: 0 1 190px;
+    width: 190px;
+    min-width: 120px;
+    padding: 6px 8px;
+    font-size: .86rem;
+}
+
+#st-chatu8-tab-image-router .sir2-ruleset-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+}
+
 #st-chatu8-tab-image-router .sir2-rule {
     display: flex;
     flex-direction: column;
@@ -956,6 +1008,19 @@
         grid-template-columns: 1fr;
     }
 
+    #st-chatu8-tab-image-router .sir2-ruleset-pick {
+        flex: 1 1 100%;
+    }
+
+    #st-chatu8-tab-image-router .sir2-ruleset-actions {
+        width: 100%;
+        margin-left: 0;
+    }
+
+    #st-chatu8-tab-image-router .sir2-ruleset-actions .sir2-btn {
+        flex: 1 1 auto;
+    }
+
     #st-chatu8-tab-image-router .sir2-host-off-btn {
         margin-left: 0;
     }
@@ -982,6 +1047,11 @@
 
     #st-chatu8-tab-image-router .sir2-rule-head .sir2-rule-name {
         flex: 1 1 100%;
+    }
+
+    #st-chatu8-tab-image-router #sir2-ruleset-name {
+        flex: 1 1 100%;
+        width: auto;
     }
 
     #st-chatu8-tab-image-router .sir2-priority {

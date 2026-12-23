@@ -25,6 +25,7 @@ const IMAGE_BLOCK_SOURCE = '<image\\b[^>]*>([\\s\\S]*?)<\\/image>';
 export const ROUTE_EVENT = 'st-image-router:updated';
 export const MAX_LOGS = 160;
 export const MAX_PROCESSED_LOGS = 80;
+export const RULE_SET_EXPORT_FORMAT = 'st-image-router-ruleset';
 
 export const DEFAULT_LLM_TEMPLATE = `你是生图提示词转写器。用户会给你一个 <imgthink> 画面规划块。请根据系统规则把它改写成适合目标模型的最终提示词。
 
@@ -124,12 +125,80 @@ export function normalizeRule(raw, index = 0) {
     };
 }
 
+export function normalizeRuleSet(raw, index = 0) {
+    const input = raw && typeof raw === 'object' ? raw : {};
+    const fallbackName = `规则集 ${index + 1}`;
+    return {
+        id: String(input.id || makeId('set')),
+        name: String(input.name || fallbackName).trim() || fallbackName,
+        rules: (Array.isArray(input.rules) ? input.rules : []).map((rule, i) => normalizeRule(rule, i)),
+    };
+}
+
+/** Export a rule set (rules only; identity is recreated on import). */
+export function serializeRuleSet(ruleSet) {
+    const set = normalizeRuleSet(ruleSet || {});
+    return {
+        format: RULE_SET_EXPORT_FORMAT,
+        version: 1,
+        name: set.name,
+        rules: set.rules.map((rule) => ({
+            name: rule.name,
+            enabled: rule.enabled,
+            priority: rule.priority,
+            keywords: [...rule.keywords],
+            regex: [...rule.regex],
+            targetProfile: rule.targetProfile,
+            promptRule: rule.promptRule,
+        })),
+    };
+}
+
+/**
+ * Parse an exported rule-set JSON (or a bare rules array / {rules:[...]}).
+ * Returns a fresh rule set with new set / rule ids.
+ */
+export function parseImportedRuleSet(raw) {
+    let data = raw;
+    if (typeof raw === 'string') {
+        try {
+            data = JSON.parse(raw);
+        } catch (error) {
+            return { ok: false, error: `JSON 解析失败：${error?.message || error}` };
+        }
+    }
+    if (!data || typeof data !== 'object') {
+        return { ok: false, error: '规则集文件内容不是 JSON 对象或数组' };
+    }
+    let setSource = data.ruleSet && typeof data.ruleSet === 'object' ? data.ruleSet : data;
+    let rulesSource;
+    if (Array.isArray(setSource)) {
+        rulesSource = setSource;
+    } else if (Array.isArray(setSource.rules)) {
+        rulesSource = setSource.rules;
+    } else if (Array.isArray(data.rules)) {
+        rulesSource = data.rules;
+        setSource = data;
+    } else {
+        return { ok: false, error: '未找到 rules 数组（需要规则集 JSON 或规则数组）' };
+    }
+    if (!rulesSource.every((rule) => rule && typeof rule === 'object' && !Array.isArray(rule))) {
+        return { ok: false, error: 'rules 内存在非法规则项' };
+    }
+    const name = String(setSource.name || data.name || '导入规则集').trim() || '导入规则集';
+    const rules = rulesSource.map((rule, index) => normalizeRule({ ...rule, id: makeId('rule') }, index));
+    return { ok: true, ruleSet: normalizeRuleSet({ id: makeId('set'), name, rules }, 0) };
+}
+
 export function createDefaultAdapterSettings() {
+    const defaultRuleSet = { id: 'set-default', name: '默认规则集', rules: [] };
     return {
         version: 2,
         enabled: false,
         matchFields: ['画风判断', '画风锁'],
-        rules: [],
+        ruleSets: [defaultRuleSet],
+        activeRuleSetId: defaultRuleSet.id,
+        rules: defaultRuleSet.rules,
         llm: {
             profile: '默认',
             maxTokens: 4096,
@@ -152,11 +221,31 @@ export function normalizeAdapterSettings(raw) {
     const rawMatchFields = Object.prototype.hasOwnProperty.call(input, 'matchFields')
         ? parseLineList(input.matchFields || [])
         : defaults.matchFields;
+    let ruleSets = Array.isArray(input.ruleSets)
+        ? input.ruleSets.map((set, index) => normalizeRuleSet(set, index))
+        : [];
+    let activeRuleSetId = String(input.activeRuleSetId || '').trim();
+    if (ruleSets.length === 0) {
+        // Migrate legacy flat `rules` into the default rule set.
+        const legacyRules = Array.isArray(input.rules)
+            ? input.rules.map((rule, index) => normalizeRule(rule, index))
+            : [];
+        ruleSets = [normalizeRuleSet({ id: 'set-default', name: '默认规则集', rules: legacyRules }, 0)];
+        activeRuleSetId = ruleSets[0].id;
+    }
+    let activeSet = ruleSets.find((set) => set.id === activeRuleSetId);
+    if (!activeSet) {
+        activeSet = ruleSets[0];
+        activeRuleSetId = activeSet.id;
+    }
     return {
         version: 2,
         enabled: input.enabled === true || input.enabled === 'true',
         matchFields: rawMatchFields,
-        rules: (Array.isArray(input.rules) ? input.rules : []).map((rule, index) => normalizeRule(rule, index)),
+        ruleSets,
+        activeRuleSetId,
+        // `rules` is a live alias of the active rule set (engine/UI use it).
+        rules: activeSet.rules,
         llm: {
             profile: String(llmInput.profile || defaults.llm.profile).trim() || '默认',
             maxTokens: clampInt(llmInput.maxTokens, 128, 32768, defaults.llm.maxTokens),

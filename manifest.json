@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "local",
-    "version": "2.0.5",
+    "version": "2.1.0",
     "description": "读取智绘姬正文里的 <imgthink> 规划块，按人类可编辑的关键词/正则链接规则选择目标模型与提示词规则，由 LLM 改写成目标模型提示词后交给智绘姬本体生图并插图。不修改 st-chatu8 本体。",
     "homePage": "https://github.com/tanght233/st-image-router",
     "auto_update": false
