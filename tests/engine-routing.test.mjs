@@ -9,6 +9,8 @@ import {
     clearRouterCache,
     getRouterCacheSize,
     clearPromptCache,
+    installPromptAdapterEngine,
+    syncRouteRegenButtons,
     __engineTest__,
 } from '../engine.js';
 import { makeFixture } from './fixtures.js';
@@ -522,6 +524,51 @@ test('processMessage auto flow: no base calls Router then Rewriter and degrades/
     }
 });
 
+test('processMessage with autoGenerate=false rewrites and prepares the native route without clicking generate', async () => {
+    const cfg = makeCfg({ autoGenerate: false });
+    const raw = '<image><imgthink>\n画风判断: 写实摄影\n服装: 白衬衫\n</imgthink>\nimage###__SIR_IMGTHINK_PENDING__###\n</image>';
+    const message = { mes: raw, swipes: [raw], swipe_id: 0, extra: {} };
+    const ctx = makeCtx(cfg, { characterBase: 'qwen', chat: [message] });
+    let saved = 0;
+    ctx.saveChat = async () => { saved += 1; };
+    const fetchImpl = makeFetch(() => 'A realistic cinematic photo of a woman in a white shirt, soft studio light.');
+    const dom = installFakeDom(0);
+    try {
+        const summary = await processMessage(0, { ctxOverride: ctx, fetchImpl, force: true });
+        assert.equal(summary.ok, true);
+        assert.equal(summary.ready, 1);
+        assert.equal(summary.autoGenerate, false);
+        assert.equal(summary.awaitingManual, true);
+        assert.equal(fetchImpl.calls.length, 1, 'prompt rewriting still runs once');
+        assert.equal(fetchImpl.calls[0].body.model, 'writer-model');
+        assert.equal(dom.clickCount, 0, 'autoGenerate=false must never auto-click the native ComfyUI button');
+        assert.equal(dom.button.dataset.sirPreparedRoute, '1', 'first manual click uses the already-registered route');
+        assert.equal(dom.button.dataset.sirRule, 'qwen');
+        assert.equal(dom.button.dataset.link, 'A realistic cinematic photo of a woman in a white shirt, soft studio light.');
+        assert.equal(dom.button.dataset.imageTag, dom.button.dataset.link);
+        assert.equal('change' in dom.button.dataset, false);
+        assert.equal('video' in dom.button.dataset, false);
+        assert.equal('activeMode' in dom.button.dataset, false);
+        assert.equal(dom.button.textContent, '生成图片');
+        assert.equal(saved >= 1, true);
+        assert.equal(message.mes.includes('__SIR_IMGTHINK_PENDING__'), false, 'placeholder is replaced so manual click sees the rewritten prompt');
+        assert.match(message.mes, /image###A realistic cinematic photo/);
+        assert.equal(message.swipes[0], message.mes);
+        const record = message.extra.stImageRouter.blocks['0:0'];
+        assert.equal(record.stage, 'base');
+        assert.equal(record.ruleId, 'qwen');
+        const pending = __engineTest__.getPendingRoutes().at(-1);
+        assert.equal(pending.ruleId, 'qwen');
+        assert.equal(pending.targetProfile, 'qwen');
+        assert.equal(pending.prompt, dom.button.dataset.link);
+        assert.equal(pending.fixedPositive, 'cinematic, best quality');
+        const logs = ctx.extensionSettings['st-image-router'].logs || [];
+        assert.ok(logs.some((entry) => entry.stage === 'dispatch' && entry.status === 'ready' && /等待手动点击生图/.test(entry.message || '')));
+    } finally {
+        dom.restore();
+    }
+});
+
 test('processMessage auto flow discards results when swipe/content changes while LLM is pending', async () => {
     const cfg = makeCfg();
     const raw = '<image><imgthink>\n画风判断: 写实摄影\n服装: 白衬衫\n</imgthink>\nimage###__SIR_IMGTHINK_PENDING__###\n</image>';
@@ -698,4 +745,117 @@ test('testImgthinkWithLlm llm_full uses one call and reports usedFullLlm without
     assert.equal(result.usedFullLlm, true);
     assert.equal(fetchImpl.calls.length, 1);
     assert.match(result.prompt, /Anime cel shaded portrait/);
+});
+
+test('syncRouteRegenButtons removes existing decision panels when showDecisionPanel=false', () => {
+    const removed = [];
+    const alive = new Set();
+    const panels = [0, 1].map((id) => {
+        const panel = { id, remove() { removed.push(id); alive.delete(panel); } };
+        alive.add(panel);
+        return panel;
+    });
+    const root = {
+        querySelectorAll(selector) {
+            if (selector === '.sir-route-panel') return [...alive];
+            return [];
+        },
+    };
+    const style = { id: '', textContent: '', parentElement: null };
+    const head = { appendChild(node) { node.parentElement = head; } };
+    const fakeDoc = {
+        getElementById(id) {
+            if (id === 'chat') return root;
+            if (id === 'sir-route-regen-style') return style;
+            return null;
+        },
+        createElement(tag) { return { tagName: String(tag).toUpperCase(), style: {}, dataset: {}, appendChild() {} }; },
+        head,
+        documentElement: head,
+        body: head,
+    };
+    const previousDocument = globalThis.document;
+    globalThis.document = fakeDoc;
+    try {
+        const ctx = makeCtx(makeCfg({ showDecisionPanel: false }));
+        const created = syncRouteRegenButtons(ctx);
+        assert.equal(created, 0);
+        assert.equal(removed.length, 2, 'every existing decision panel is removed immediately');
+        assert.equal(alive.size, 0);
+    } finally {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
+});
+
+test('native click guard lets the first prepared-route click through once, then routes later clicks through the adapter', async () => {
+    const ctx = makeCtx(makeCfg({ autoGenerate: false }));
+    const rewritten = '<image><imgthink>\n画风判断: 写实摄影\n</imgthink>\nimage###rewritten manual prompt###\n</image>';
+    ctx.chat = [{ mes: rewritten, swipes: [rewritten], swipe_id: 0, extra: {} }];
+    const listeners = {};
+    const previousDocument = globalThis.document;
+    const previousST = globalThis.SillyTavern;
+    const previousCSS = globalThis.CSS;
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = async () => { throw new Error('network disabled in click-guard test'); };
+    globalThis.document = {
+        addEventListener(type, handler, capture) { listeners[type] = { handler, capture }; },
+        querySelector() { return null; },
+        querySelectorAll() { return []; },
+        getElementById() { return null; },
+        dispatchEvent() {},
+    };
+    globalThis.CSS = { escape: (value) => String(value) };
+    globalThis.SillyTavern = { getContext: () => ctx };
+    ctx.eventSource = { on() {} };
+    ctx.eventTypes = {};
+    try {
+        installPromptAdapterEngine(globalThis);
+        assert.ok(listeners.click?.handler, 'the capture click guard must be installed');
+        assert.equal(listeners.click.capture, true);
+        const handler = listeners.click.handler;
+        const makeButton = (dataset) => {
+            const mes = { dataset: { mesid: '0' }, getAttribute: (name) => (name === 'mesid' ? '0' : null) };
+            const button = {
+                dataset,
+                closest(selector) {
+                    if (selector === 'button.image-tag-button') return button;
+                    if (selector === '.mes') return mes;
+                    return null;
+                },
+            };
+            return button;
+        };
+        const prepared = makeButton({ link: 'rewritten manual prompt', sirPreparedRoute: '1' });
+        let preparedPrevented = false;
+        handler({
+            target: prepared,
+            preventDefault() { preparedPrevented = true; },
+            stopImmediatePropagation() {},
+            stopPropagation() {},
+        });
+        assert.equal(preparedPrevented, false, 'the prepared first manual click reaches st-chatu8 with its pending route');
+        assert.equal('sirPreparedRoute' in prepared.dataset, false, 'marker is one-shot');
+
+        // With the marker gone and a non-pending link, the guard intercepts the
+        // click and starts the adapter's manual re-route flow.
+        const later = makeButton({ link: 'rewritten manual prompt' });
+        let laterPrevented = false;
+        handler({
+            target: later,
+            preventDefault() { laterPrevented = true; },
+            stopImmediatePropagation() {},
+            stopPropagation() {},
+        });
+        assert.equal(laterPrevented, true, 'subsequent clicks are routed through handleRouteRegenClick');
+    } finally {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+        if (previousCSS === undefined) delete globalThis.CSS;
+        else globalThis.CSS = previousCSS;
+        if (previousFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = previousFetch;
+    }
 });

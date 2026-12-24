@@ -24,7 +24,7 @@ import {
     writeChatBinding,
     persistChatBinding,
 } from './adapter.js';
-import { testImgthinkWithLlm } from './engine.js';
+import { testImgthinkWithLlm, syncRouteRegenButtons } from './engine.js';
 import { ruleIsUsable } from './router.js';
 import { resolveTargetModel } from './workflow.js';
 
@@ -36,6 +36,12 @@ let observer = null;
 let ensureScheduled = false;
 let testerBusy = false;
 const expandedRuleIds = new Set();
+// Per rule+section fold state: `${ruleId}:${foldKey}` -> open. Unset fold keys
+// fall back to DEFAULT_OPEN_RULE_FOLD so freshly expanded rules stay compact.
+const ruleFoldState = new Map();
+const DEFAULT_OPEN_RULE_FOLD = 'match';
+const PANE_TABS = ['rules', 'model', 'test'];
+let activePaneTab = 'rules';
 const STAGE_LABEL = {
     override: '硬覆盖',
     base: '基底',
@@ -293,6 +299,41 @@ function baseStatus(ctx, cfg) {
     };
 }
 
+function conditionCriteriaCount(condition) {
+    const c = normalizeCondition(condition || {});
+    return c.allOf.length + c.anyOf.length + c.exclude.length + c.fieldsNonEmpty.length;
+}
+
+function ruleFoldTag(text, tone = '') {
+    return `<span class="sir2-fold-tag${tone ? ` sir2-fold-tag-${tone}` : ''}">${escapeHtml(text)}</span>`;
+}
+
+function ruleFoldOpen(ruleId, key) {
+    const stateKey = `${ruleId}:${key}`;
+    if (ruleFoldState.has(stateKey)) return ruleFoldState.get(stateKey);
+    return key === DEFAULT_OPEN_RULE_FOLD;
+}
+
+function forgetRuleUiState(ruleId) {
+    const prefix = `${ruleId}:`;
+    for (const key of [...ruleFoldState.keys()]) {
+        if (key.startsWith(prefix)) ruleFoldState.delete(key);
+    }
+}
+
+function ruleFoldDetails(rule, key, titleHtml, hint, tagHtml, bodyHtml) {
+    const open = ruleFoldOpen(rule.id, key);
+    return `
+        <details class="sir2-rule-fold" data-rule-fold="${key}"${open ? ' open' : ''}>
+          <summary>
+            ${titleHtml}
+            ${hint ? `<span class="sir2-fold-hint">${escapeHtml(hint)}</span>` : ''}
+            <span class="sir2-fold-tags">${tagHtml || ''}</span>
+          </summary>
+          <div class="sir2-fold-body">${bodyHtml}</div>
+        </details>`;
+}
+
 function ruleHtml(rule, index) {
     const st = getStSettings(getCtx());
     const expanded = expandedRuleIds.has(rule.id);
@@ -308,6 +349,22 @@ function ruleHtml(rule, index) {
     }
     if (!String(rule.capabilityCard || '').trim()) summary.push('<span class="sir2-chip sir2-chip-warn">缺少能力卡</span>');
     if (!String(rule.promptRule || '').trim()) summary.push('<span class="sir2-chip sir2-chip-warn">缺少提示词规则</span>');
+    const criteriaCount = conditionCriteriaCount(rule.match);
+    const overrideActive = Boolean(rule.override && conditionHasCriteria(rule.override.when));
+    const baseRejectActive = Boolean(rule.baseReject && conditionHasCriteria(rule.baseReject.when));
+    const capabilityFilled = Boolean(String(rule.capabilityCard || '').trim());
+    const promptRuleFilled = Boolean(String(rule.promptRule || '').trim());
+    const titleLabel = (label, code) => `<span class="sir2-fold-title"><b>${label}</b><code>${code}</code></span>`;
+    const matchTag = criteriaCount ? ruleFoldTag(`${criteriaCount} 项条件`, 'accent') : ruleFoldTag('未配置', 'warn');
+    const capabilityTag = capabilityFilled ? ruleFoldTag('已填写') : ruleFoldTag('缺失', 'warn');
+    const overrideTag = overrideActive
+        ? ruleFoldTag('已启用', 'accent')
+        : (rule.override?.reason ? ruleFoldTag('仅原因，未生效', 'warn') : ruleFoldTag('未启用'));
+    const baseRejectTag = baseRejectActive
+        ? ruleFoldTag('已启用', 'accent')
+        : (rule.baseReject?.reason ? ruleFoldTag('仅原因，未生效', 'warn') : ruleFoldTag('未启用'));
+    const promptTargetTag = rule.targetProfile ? ruleFoldTag(`→ ${rule.targetProfile}`, 'accent') : ruleFoldTag('未选档案', 'warn');
+    const promptRuleTag = promptRuleFilled ? '' : ruleFoldTag('缺提示词规则', 'warn');
     return `
     <div class="sir2-rule${rule.enabled ? '' : ' sir2-rule-disabled'}${expanded ? ' sir2-rule-expanded' : ' sir2-rule-collapsed'}" data-rule-id="${escapeHtml(rule.id)}">
       <div class="sir2-rule-head">
@@ -324,6 +381,7 @@ function ruleHtml(rule, index) {
           <input type="number" data-rule-field="priority" value="${escapeHtml(rule.priority)}" step="1" aria-label="规则优先级">
         </label>
         <span class="sir2-rule-actions">
+          <button type="button" class="sir2-btn sir2-btn-sm sir2-duplicate" title="复制规则（完整复制条件、能力卡与提示词规则，生成副本）" aria-label="复制规则">复制</button>
           <button type="button" class="sir2-btn sir2-icon-btn sir2-move-up" title="上移" aria-label="上移规则">↑</button>
           <button type="button" class="sir2-btn sir2-icon-btn sir2-move-down" title="下移" aria-label="下移规则">↓</button>
           <button type="button" class="sir2-btn sir2-btn-danger sir2-delete" title="删除规则">删除</button>
@@ -332,48 +390,49 @@ function ruleHtml(rule, index) {
       ${expanded ? `
       <div class="sir2-rule-grid">
         ${regexErrors.length ? `<div class="sir2-hint sir2-field-full">⚠ 无效正则会按不命中处理且不会报错中断出图；请修正：${escapeHtml(regexErrors.map((e) => `${e.scope} ${e.term}（${e.error}）`).join('；'))}</div>` : ''}
-        <div class="sir2-field-full sir2-cond-title"><b>普通匹配条件（match）</b> <span class="sir2-field-hint">对象内各组按 AND 组合；空条件永不命中；同分保持列表顺序</span></div>
-        ${conditionFieldsHtml('match', rule.match)}
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label">能力卡片 <span class="sir2-field-hint">2–3 句，写给 Router LLM：适用什么、不适用什么；不要写“最强/全能”这类无区分度描述</span></span>
-          <textarea data-rule-field="capabilityCard" rows="3" placeholder="擅长……；不擅长……">${escapeHtml(rule.capabilityCard || '')}</textarea>
-        </label>
-        <div class="sir2-field-full sir2-cond-title"><b>硬覆盖（override）</b> <span class="sir2-field-hint">阶段 1：条件命中时强制锁定本规则，优先于基底与 LLM；条件为空表示不启用</span></div>
-        ${conditionFieldsHtml('override.when', rule.override?.when)}
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label">硬覆盖原因 <span class="sir2-field-hint">写入决策解释与日志，例如：画面含文字排版</span></span>
-          <input type="text" data-rule-field="override.reason" value="${escapeHtml(rule.override?.reason || '')}" placeholder="画面含文字，需要 Qwen 排版能力">
-        </label>
-        <div class="sir2-field-full sir2-cond-title"><b>基底短板（baseReject）</b> <span class="sir2-field-hint">仅在本规则作为 hybrid 基底时检查；命中则基底失效并进入阶段 3（本规则本轮不再作为候选，除非是最终兜底）</span></div>
-        ${conditionFieldsHtml('baseReject.when', rule.baseReject?.when)}
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label">基底短板原因 <span class="sir2-field-hint">例如：基底不适合硬核 R18</span></span>
-          <input type="text" data-rule-field="baseReject.reason" value="${escapeHtml(rule.baseReject?.reason || '')}" placeholder="基底不适合硬核 R18 交互">
-        </label>
-        <label class="sir2-field">
-          <span class="sir2-field-label">目标 ComfyUI 档案</span>
-          <select data-rule-field="targetProfile">${profileOptions(st, rule.targetProfile)}</select>
-        </label>
-        <div class="sir2-field-full sir2-cond-title"><b>固定提示词（本规则专属）</b> <span class="sir2-field-hint">最终正面 = 固定正面前置 + Rewriter 主提示词 + 固定正面后置；固定负面只用于本规则；重复标签会自动去重，留空则不加</span></div>
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label">固定正面（前置） <span class="sir2-field-hint">逗号分隔标签，拼在 Rewriter 主提示词前面；例如 Anima 的 masterpiece, best quality, score_7, safe</span></span>
-          <textarea class="sir2-mono" data-rule-field="fixedPositive" rows="2" spellcheck="false" placeholder="masterpiece, best quality, score_7, safe">${escapeHtml(rule.fixedPositive || '')}</textarea>
-        </label>
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label">固定正面（后置） <span class="sir2-field-hint">拼在主提示词后面，可放 AQT 等质量标签；留空不加</span></span>
-          <textarea class="sir2-mono" data-rule-field="fixedPositiveEnd" rows="2" spellcheck="false" placeholder="best quality, amazing quality, very aesthetic, absurdres">${escapeHtml(rule.fixedPositiveEnd || '')}</textarea>
-        </label>
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label">固定负面 <span class="sir2-field-hint">该规则的固定负面；留空则不加；写实/Qwen 等没有强制负面的模型可留空</span></span>
-          <textarea class="sir2-mono" data-rule-field="fixedNegative" rows="2" spellcheck="false" placeholder="worst quality, low quality, score_1, score_2, score_3, artist name">${escapeHtml(rule.fixedNegative || '')}</textarea>
-        </label>
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label"><span class="sir2-check-inline"><input type="checkbox" data-rule-field="useHostNegative"${rule.useHostNegative ? ' checked' : ''}><span>叠加宿主全局负面</span></span> <span class="sir2-field-hint">开启后在本规则固定负面之前加上宿主当前预设负面和 UCP_comfyui；Anima 可开启，写实/Qwen 通常关闭</span></span>
-        </label>
-        <label class="sir2-field sir2-field-full">
-          <span class="sir2-field-label">生图提示词规则 <span class="sir2-field-hint">人类可直接编辑；作为 LLM 的 system prompt</span></span>
-          <textarea class="sir2-prompt-rule sir2-mono" data-rule-field="promptRule" rows="9" spellcheck="false">${escapeHtml(rule.promptRule || '')}</textarea>
-        </label>
+        ${ruleFoldDetails(rule, 'match', titleLabel('普通匹配条件', 'match'), '对象内各组按 AND 组合；空条件永不命中；同分保持列表顺序', matchTag, conditionFieldsHtml('match', rule.match))}
+        ${ruleFoldDetails(rule, 'capability', titleLabel('能力卡片', 'capabilityCard'), '2–3 句：适用什么、不适用什么', capabilityTag, `
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">能力卡片 <span class="sir2-field-hint">写给 Router LLM；不要写“最强/全能”这类无区分度描述</span></span>
+            <textarea data-rule-field="capabilityCard" rows="2" placeholder="擅长……；不擅长……">${escapeHtml(rule.capabilityCard || '')}</textarea>
+          </label>`)}
+        ${ruleFoldDetails(rule, 'override', titleLabel('硬覆盖', 'override'), '阶段 1：命中则强制锁定本规则，优先于基底与 LLM；条件为空不启用', overrideTag, `
+          ${conditionFieldsHtml('override.when', rule.override?.when)}
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">硬覆盖原因 <span class="sir2-field-hint">写入决策解释与日志，例如：画面含文字排版</span></span>
+            <input type="text" data-rule-field="override.reason" value="${escapeHtml(rule.override?.reason || '')}" placeholder="画面含文字，需要 Qwen 排版能力">
+          </label>`)}
+        ${ruleFoldDetails(rule, 'baseReject', titleLabel('基底短板', 'baseReject'), '仅在本规则作为 hybrid 基底时检查；命中则基底失效并进入阶段 3', baseRejectTag, `
+          ${conditionFieldsHtml('baseReject.when', rule.baseReject?.when)}
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">基底短板原因 <span class="sir2-field-hint">例如：基底不适合硬核 R18</span></span>
+            <input type="text" data-rule-field="baseReject.reason" value="${escapeHtml(rule.baseReject?.reason || '')}" placeholder="基底不适合硬核 R18 交互">
+          </label>`)}
+        ${ruleFoldDetails(rule, 'prompt', titleLabel('目标档案与提示词', 'target · prompts'), '最终正面 = 固定正面前置 + Rewriter 主提示词 + 固定正面后置', `${promptTargetTag}${promptRuleTag}`, `
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">目标 ComfyUI 档案</span>
+            <select data-rule-field="targetProfile">${profileOptions(st, rule.targetProfile)}</select>
+          </label>
+          <div class="sir2-field-full sir2-cond-title"><b>固定提示词（本规则专属）</b> <span class="sir2-field-hint">固定负面只用于本规则；重复标签会自动去重，留空则不加</span></div>
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">固定正面（前置） <span class="sir2-field-hint">逗号分隔标签，拼在 Rewriter 主提示词前面；例如 Anima 的 masterpiece, best quality, score_7, safe</span></span>
+            <textarea class="sir2-mono" data-rule-field="fixedPositive" rows="2" spellcheck="false" placeholder="masterpiece, best quality, score_7, safe">${escapeHtml(rule.fixedPositive || '')}</textarea>
+          </label>
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">固定正面（后置） <span class="sir2-field-hint">拼在主提示词后面，可放 AQT 等质量标签；留空不加</span></span>
+            <textarea class="sir2-mono" data-rule-field="fixedPositiveEnd" rows="2" spellcheck="false" placeholder="best quality, amazing quality, very aesthetic, absurdres">${escapeHtml(rule.fixedPositiveEnd || '')}</textarea>
+          </label>
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">固定负面 <span class="sir2-field-hint">该规则的固定负面；留空则不加；写实/Qwen 等没有强制负面的模型可留空</span></span>
+            <textarea class="sir2-mono" data-rule-field="fixedNegative" rows="2" spellcheck="false" placeholder="worst quality, low quality, score_1, score_2, score_3, artist name">${escapeHtml(rule.fixedNegative || '')}</textarea>
+          </label>
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label"><span class="sir2-check-inline"><input type="checkbox" data-rule-field="useHostNegative"${rule.useHostNegative ? ' checked' : ''}><span>叠加宿主全局负面</span></span> <span class="sir2-field-hint">开启后在本规则固定负面之前加上宿主当前预设负面和 UCP_comfyui；Anima 可开启，写实/Qwen 通常关闭</span></span>
+          </label>
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">生图提示词规则 <span class="sir2-field-hint">人类可直接编辑；作为 LLM 的 system prompt</span></span>
+            <textarea class="sir2-prompt-rule sir2-mono" data-rule-field="promptRule" rows="8" spellcheck="false">${escapeHtml(rule.promptRule || '')}</textarea>
+          </label>`)}
       </div>
       ` : `
       <button type="button" class="sir2-rule-summary" title="点击展开编辑">
@@ -425,6 +484,7 @@ function buildPaneHtml(ctx) {
     const characterBinding = readCharacterBinding(character);
     const chatBinding = readChatBinding(ctx);
     const baseInfo = baseStatus(ctx, cfg);
+    const isTab = (name) => activePaneTab === name;
     return `
     <div class="sir2-wrap">
       <div class="sir2-hero">
@@ -432,15 +492,36 @@ function buildPaneHtml(ctx) {
           <div class="sir2-hero-icon" aria-hidden="true">✦</div>
           <div class="sir2-hero-text">
             <div class="sir2-title">imgthink 提示词适配器</div>
-            <div class="sir2-sub">读取 <code>&lt;imgthink&gt;</code> 全字段 → 选模型（规则 / 基底 / Router）→ 改写成生图提示词 → 智绘姬本体生图并插图</div>
+            <div class="sir2-sub">读取 <code>&lt;imgthink&gt;</code> → 选模型（规则 / 基底 / Router）→ 改写提示词 → 智绘姬生图</div>
+            <div class="sir2-auto-note${cfg.autoGenerate ? '' : ' sir2-auto-note-off'}" id="sir2-auto-mode"><span class="sir2-dot" aria-hidden="true"></span>${cfg.autoGenerate ? '改写后自动生图（发送到 ComfyUI）' : '仅自动改写，不自动发送 ComfyUI'}</div>
           </div>
         </div>
-        <label class="sir2-switch sir2-enable-switch" title="启用后自动处理带 imgthink 的回复">
-          <input type="checkbox" id="sir2-enabled" data-global="enabled"${cfg.enabled ? ' checked' : ''}>
-          <span class="sir2-switch-track" aria-hidden="true"></span>
-          <span class="sir2-switch-label">启用适配器</span>
-        </label>
+        <div class="sir2-hero-controls">
+          <label class="sir2-switch sir2-enable-switch" title="启用后自动处理带 imgthink 的回复">
+            <input type="checkbox" id="sir2-enabled" data-global="enabled"${cfg.enabled ? ' checked' : ''}>
+            <span class="sir2-switch-track" aria-hidden="true"></span>
+            <span class="sir2-switch-label">启用适配器</span>
+          </label>
+          <label class="sir2-switch sir2-auto-generate-switch" title="开启：改写完成后自动点击图片按钮，把提示词发送到 ComfyUI；关闭：只自动改写提示词，必须手动点击图片按钮才会生图">
+            <input type="checkbox" id="sir2-auto-generate" data-global="autoGenerate"${cfg.autoGenerate ? ' checked' : ''}>
+            <span class="sir2-switch-track" aria-hidden="true"></span>
+            <span class="sir2-switch-label">自动生图</span>
+          </label>
+          <label class="sir2-switch sir2-show-panel-switch" title="开启：在每张已处理图片下方显示命中规则、改用其他规则重画与设为角色基底；关闭：隐藏这些决策面板，自动改写与生图路由不受影响">
+            <input type="checkbox" id="sir2-show-decision-panel" data-global="showDecisionPanel"${cfg.showDecisionPanel ? ' checked' : ''}>
+            <span class="sir2-switch-track" aria-hidden="true"></span>
+            <span class="sir2-switch-label">决策面板</span>
+          </label>
+        </div>
       </div>
+
+      <div class="sir2-tabs" role="tablist" aria-label="imgthink 适配设置">
+        <button type="button" class="sir2-tab${isTab('model') ? ' sir2-tab-active' : ''}" id="sir2-tab-btn-model" role="tab" aria-selected="${isTab('model') ? 'true' : 'false'}" aria-controls="sir2-tab-model" tabindex="${isTab('model') ? '0' : '-1'}" data-sir-tab="model"><span aria-hidden="true">⚙</span><span>模型与 LLM</span></button>
+        <button type="button" class="sir2-tab${isTab('rules') ? ' sir2-tab-active' : ''}" id="sir2-tab-btn-rules" role="tab" aria-selected="${isTab('rules') ? 'true' : 'false'}" aria-controls="sir2-tab-rules" tabindex="${isTab('rules') ? '0' : '-1'}" data-sir-tab="rules"><span aria-hidden="true">⇄</span><span>规则</span><span class="sir2-tab-count">${sortedRules.length}</span></button>
+        <button type="button" class="sir2-tab${isTab('test') ? ' sir2-tab-active' : ''}" id="sir2-tab-btn-test" role="tab" aria-selected="${isTab('test') ? 'true' : 'false'}" aria-controls="sir2-tab-test" tabindex="${isTab('test') ? '0' : '-1'}" data-sir-tab="test"><span aria-hidden="true">⚗</span><span>测试与日志</span></button>
+      </div>
+
+      <div class="sir2-tab-panel" id="sir2-tab-model" role="tabpanel" aria-labelledby="sir2-tab-btn-model" data-sir-panel="model"${isTab('model') ? '' : ' hidden'}>
 
       <div class="sir2-notice${hostAuto || hostClick ? ' sir2-notice-warn' : ''}">
         <div class="sir2-notice-head">
@@ -449,7 +530,7 @@ function buildPaneHtml(ctx) {
           <span class="sir2-pill ${hostClick ? 'sir2-pill-warn' : 'sir2-pill-ok'}"><span class="sir2-dot" aria-hidden="true"></span>自动点击 ${hostClick ? '开启（建议关闭）' : '已关闭'}</span>
           <button type="button" class="sir2-btn sir2-btn-ghost sir2-btn-sm sir2-host-off-btn" id="sir2-host-off">${hostAuto || hostClick ? '关闭宿主自动 LLM 生图与自动点击' : '开启宿主自动 LLM 生图与自动点击'}</button>
         </div>
-        <div class="sir2-hint">适配器由插件自己读取新消息、调用 LLM 改写并在改写完成后触发生图按钮；不需要宿主自动 LLM 生图。请选择只输出 imgthink 的聊天预设（例如 imgthink 适配器预设）。</div>
+        <div class="sir2-hint">适配器会自己读取新消息并调用 LLM 改写；页面右上角「自动生图」关闭时只改写、不发送 ComfyUI，需手动点击图片按钮。宿主自己的自动 LLM 生图 / 自动点击建议保持关闭；请选择只输出 imgthink 的聊天预设（例如 imgthink 适配器预设）。</div>
       </div>
 
       <section class="sir2-section">
@@ -504,6 +585,7 @@ function buildPaneHtml(ctx) {
           </div>
         </div>
 
+        <div class="sir2-llm-cards">
         <div class="sir2-subcard${cfg.routingMode === 'rule' || cfg.routingMode === 'llm_full' ? ' sir2-subcard-muted' : ''}">
           <div class="sir2-subcard-head">
             <h5><span class="sir2-step">2</span>Router LLM <span class="sir2-subcard-title-hint">只负责“选哪个模型”</span></h5>
@@ -568,6 +650,7 @@ function buildPaneHtml(ctx) {
             <span>缓存已生成的提示词 <span class="sir2-hint-inline">同消息、同规则、同 imgthink 不重复调用 LLM</span></span>
           </label>
         </div>
+        </div>
 
         <details class="sir2-advanced">
           <summary>高级：旧规则默认匹配字段</summary>
@@ -599,13 +682,18 @@ function buildPaneHtml(ctx) {
           <div class="sir2-hint sir2-field-full" id="sir2-base-status">${escapeHtml(baseInfo.text)}</div>
         </div>
       </section>
+      </div>
 
+      <div class="sir2-tab-panel" id="sir2-tab-rules" role="tabpanel" aria-labelledby="sir2-tab-btn-rules" data-sir-panel="rules"${isTab('rules') ? '' : ' hidden'}>
       <section class="sir2-section">
         <div class="sir2-section-head">
           <div class="sir2-section-heading"><span class="sir2-section-icon" aria-hidden="true">⇄</span><h4>链接规则<span class="sir2-count">${sortedRules.length}</span></h4></div>
-          <button type="button" class="sir2-btn sir2-btn-primary" id="sir2-add-rule">＋ 新增规则</button>
+          <div class="sir2-section-tools">
+            <button type="button" class="sir2-btn sir2-btn-ghost sir2-btn-sm" id="sir2-collapse-all" title="收起所有已展开的规则卡片">全部收起</button>
+            <button type="button" class="sir2-btn sir2-btn-primary" id="sir2-add-rule">＋ 新增规则</button>
+          </div>
         </div>
-        <div class="sir2-hint">每条规则 = 什么时候选它（匹配条件 / 硬覆盖）+ 它擅长什么（能力卡片）+ 怎么把 imgthink 写成提示词（提示词规则）。命中和硬覆盖都按优先级从高到低、同分按列表顺序取第一条；规则集可新建、切换、导入 / 导出。</div>
+        <div class="sir2-hint">每条规则 = 匹配条件 + 能力卡 + 提示词规则；命中和硬覆盖按优先级从高到低、同分按列表顺序取第一条。点规则标题展开，点「复制」基于现有规则创建副本。</div>
         <div class="sir2-ruleset-bar">
           <label class="sir2-ruleset-pick">
             <span class="sir2-ruleset-label">规则集</span>
@@ -622,7 +710,9 @@ function buildPaneHtml(ctx) {
         </div>
         <div id="sir2-rules">${sortedRules.map((rule, index) => ruleHtml(rule, index)).join('') || '<div class="sir2-empty">还没有规则，点击“新增规则”开始配置。</div>'}</div>
       </section>
+      </div>
 
+      <div class="sir2-tab-panel" id="sir2-tab-test" role="tabpanel" aria-labelledby="sir2-tab-btn-test" data-sir-panel="test"${isTab('test') ? '' : ' hidden'}>
       <section class="sir2-section">
         <div class="sir2-section-head">
           <div class="sir2-section-heading"><span class="sir2-section-icon" aria-hidden="true">⚗</span><h4>规则测试器<span class="sir2-badge">只调用 LLM，不生图</span></h4></div>
@@ -643,6 +733,7 @@ function buildPaneHtml(ctx) {
         </div>
         <div id="sir2-logs">${logsHtml(cfg)}</div>
       </section>
+      </div>
     </div>`;
 }
 
@@ -661,6 +752,29 @@ function setGlobalField(target) {
     else if (key === 'concurrency') cfg.concurrency = Math.max(1, Math.min(5, parseInt(val, 10) || 1));
     else if (key === 'retries') cfg.retries = Math.max(0, Math.min(3, parseInt(val, 10) || 0));
     else if (key === 'cache') cfg.cache = Boolean(val);
+    else if (key === 'autoGenerate') {
+        cfg.autoGenerate = Boolean(val);
+        if (!cfg.autoGenerate) {
+            // Host auto generation/auto click would still fire independently;
+            // turning adapter auto-generate off disables them as well.
+            const st = getStSettings(ctx);
+            if (st) {
+                st.autoLLMImageGen = 'false';
+                st.zidongdianji = 'false';
+                st.zidongdianji2 = 'false';
+            }
+        }
+        persist(ctx, cfg);
+        renderPane();
+        return;
+    }
+    else if (key === 'showDecisionPanel') {
+        cfg.showDecisionPanel = Boolean(val);
+        persist(ctx, cfg);
+        try { syncRouteRegenButtons(ctx); } catch (error) { console.warn('[st-image-router] 同步决策面板失败：', error); }
+        renderPane();
+        return;
+    }
     else if (key === 'llm.profile') cfg.llm.profile = String(val || '默认');
     else if (key === 'llm.maxTokens') cfg.llm.maxTokens = Math.max(128, Math.min(32768, parseInt(val, 10) || 4096));
     else if (key === 'llm.timeoutMsSec') cfg.llm.timeoutMs = Math.max(5000, Math.min(600000, (parseInt(val, 10) || 120) * 1000));
@@ -813,12 +927,53 @@ function addRule() {
     renderPane();
 }
 
+function makeUniqueRuleCopyName(rules, rawName) {
+    const original = String(rawName || '').trim();
+    const base = original.replace(/\s*副本(?:\s*\d+)?\s*$/, '').trim() || original || '未命名规则';
+    const names = new Set((rules || []).map((rule) => String(rule?.name || '').trim()));
+    let n = 1;
+    let candidate = `${base} 副本`;
+    while (names.has(candidate)) {
+        n += 1;
+        candidate = `${base} 副本 ${n}`;
+    }
+    return candidate;
+}
+
+function duplicateRule(id) {
+    const ctx = getCtx();
+    if (!ctx) return null;
+    const cfg = getSettings(ctx);
+    const idx = cfg.rules.findIndex((rule) => rule.id === id);
+    if (idx < 0) return null;
+    const source = cfg.rules[idx];
+    let copy;
+    try {
+        const snapshot = JSON.parse(JSON.stringify(source));
+        copy = normalizeRule({
+            ...snapshot,
+            id: makeId('rule'),
+            name: makeUniqueRuleCopyName(cfg.rules, source.name),
+        }, idx + 1);
+    } catch (error) {
+        toast('error', `复制规则失败：${error?.message || error}`);
+        return null;
+    }
+    cfg.rules.splice(idx + 1, 0, copy);
+    expandedRuleIds.add(copy.id);
+    persist(ctx, cfg);
+    renderPane();
+    toast('success', `已复制规则「${source.name || '未命名规则'}」为「${copy.name}」`);
+    return copy;
+}
+
 function deleteRule(id) {
     const ctx = getCtx();
     const cfg = getSettings(ctx);
     const idx = cfg.rules.findIndex((rule) => rule.id === id);
     if (idx >= 0) cfg.rules.splice(idx, 1);
     expandedRuleIds.delete(id);
+    forgetRuleUiState(id);
     persist(ctx, cfg);
     renderPane();
 }
@@ -842,6 +997,27 @@ function toggleRule(id) {
     renderPane();
 }
 
+function collapseAllRules() {
+    if (!expandedRuleIds.size) return;
+    expandedRuleIds.clear();
+    renderPane();
+}
+
+function switchPaneTab(tab) {
+    if (!PANE_TABS.includes(tab)) return;
+    activePaneTab = tab;
+    if (!paneRef) return;
+    paneRef.querySelectorAll('[data-sir-tab]').forEach((el) => {
+        const on = el.dataset.sirTab === activePaneTab;
+        el.classList.toggle('sir2-tab-active', on);
+        el.setAttribute('aria-selected', on ? 'true' : 'false');
+        el.setAttribute('tabindex', on ? '0' : '-1');
+    });
+    paneRef.querySelectorAll('[data-sir-panel]').forEach((el) => {
+        el.hidden = el.dataset.sirPanel !== activePaneTab;
+    });
+}
+
 function switchRuleSet(id) {
     const ctx = getCtx();
     if (!ctx) return;
@@ -849,6 +1025,7 @@ function switchRuleSet(id) {
     if (!Array.isArray(cfg.ruleSets) || !cfg.ruleSets.some((set) => set.id === id) || cfg.activeRuleSetId === id) return;
     cfg.activeRuleSetId = id;
     expandedRuleIds.clear();
+    ruleFoldState.clear();
     persist(ctx, cfg);
     renderPane();
 }
@@ -890,6 +1067,7 @@ function addRuleSet() {
     cfg.ruleSets.push(newSet);
     cfg.activeRuleSetId = newSet.id;
     expandedRuleIds.clear();
+    ruleFoldState.clear();
     expandedRuleIds.add(blankRule.id);
     persist(ctx, cfg);
     renderPane();
@@ -910,6 +1088,7 @@ function deleteRuleSet() {
     cfg.ruleSets = cfg.ruleSets.filter((set) => set.id !== activeSet.id);
     cfg.activeRuleSetId = cfg.ruleSets[0].id;
     expandedRuleIds.clear();
+    ruleFoldState.clear();
     persist(ctx, cfg);
     renderPane();
     toast('success', `已删除规则集「${activeSet.name}」`);
@@ -960,6 +1139,7 @@ async function importRuleSetFile(file) {
         cfg.ruleSets.push(imported);
         cfg.activeRuleSetId = imported.id;
         expandedRuleIds.clear();
+        ruleFoldState.clear();
         persist(ctx, cfg);
         renderPane();
         toast('success', `已导入规则集「${imported.name}」（${imported.rules.length} 条规则）`);
@@ -1155,9 +1335,41 @@ function bindPaneEvents(pane) {
             }
         }
     });
+    // `toggle` does not bubble; capture it so fold state survives re-renders.
+    pane.addEventListener('toggle', (event) => {
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        if (!target.matches('details.sir2-rule-fold[data-rule-fold]')) return;
+        const card = target.closest('.sir2-rule');
+        if (!card?.dataset.ruleId) return;
+        ruleFoldState.set(`${card.dataset.ruleId}:${target.dataset.ruleFold}`, target.open);
+    }, true);
+    pane.addEventListener('keydown', (event) => {
+        const target = event.target;
+        if (!(target instanceof Element)) return;
+        const tab = target.closest('[data-sir-tab]');
+        if (!tab) return;
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        const tabs = Array.from(pane.querySelectorAll('[data-sir-tab]'));
+        const current = tabs.indexOf(tab);
+        if (current < 0 || !tabs.length) return;
+        event.preventDefault();
+        let next = current;
+        if (event.key === 'ArrowRight') next = (current + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') next = 0;
+        else if (event.key === 'End') next = tabs.length - 1;
+        const nextTab = tabs[next];
+        if (!nextTab) return;
+        switchPaneTab(nextTab.dataset.sirTab);
+        nextTab.focus();
+    });
     pane.addEventListener('click', (event) => {
         const target = event.target;
         if (!(target instanceof Element)) return;
+        const tab = target.closest('[data-sir-tab]');
+        if (tab) { event.preventDefault(); switchPaneTab(tab.dataset.sirTab); return; }
+        if (target.closest('#sir2-collapse-all')) { event.preventDefault(); collapseAllRules(); return; }
         if (target.closest('#sir2-add-rule')) { event.preventDefault(); addRule(); return; }
         if (target.closest('#sir2-ruleset-add')) { event.preventDefault(); addRuleSet(); return; }
         if (target.closest('#sir2-ruleset-delete')) { event.preventDefault(); deleteRuleSet(); return; }
@@ -1174,6 +1386,7 @@ function bindPaneEvents(pane) {
         if (!card) return;
         const id = card.dataset.ruleId;
         if (target.closest('.sir2-rule-toggle') || target.closest('.sir2-rule-summary')) { event.preventDefault(); toggleRule(id); return; }
+        if (target.closest('.sir2-duplicate')) { event.preventDefault(); duplicateRule(id); return; }
         if (target.closest('.sir2-delete')) { event.preventDefault(); deleteRule(id); return; }
         if (target.closest('.sir2-move-up')) { event.preventDefault(); moveRule(id, -1); return; }
         if (target.closest('.sir2-move-down')) { event.preventDefault(); moveRule(id, 1); return; }
@@ -1220,6 +1433,11 @@ export const __test__ = {
     buildPaneHtml,
     ruleHtml,
     expandedRuleIds,
+    ruleFoldState,
+    duplicateRule,
+    collapseAllRules,
+    switchPaneTab,
+    getActivePaneTab: () => activePaneTab,
     setGlobalField,
     setRuleField,
     setBindingField,

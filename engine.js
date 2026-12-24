@@ -716,6 +716,7 @@ function prepareNativeButtonForReroute(button, { prompt, ruleId }) {
     delete button.dataset.retouchPrompt;
     delete button.dataset.retouchImage;
     delete button.dataset.sirRewriting;
+    delete button.dataset.sirPreparedRoute;
     button.textContent = '生成图片';
 }
 
@@ -775,6 +776,7 @@ export async function processMessage(messageId, options = {}) {
     if (!ctx) return { ok: false, skipped: 'no-context' };
     const cfg = normalizeAdapterSettings(ctx.extensionSettings?.[SETTINGS_KEY] || {});
     if (!cfg.enabled) return { ok: false, skipped: 'disabled' };
+    const autoGenerate = cfg.autoGenerate !== false;
     const message = ctx.chat?.[messageId];
     if (!message || typeof message.mes !== 'string' || message.is_user || message.is_system) {
         return { ok: false, skipped: 'not-assistant-message' };
@@ -807,7 +809,19 @@ export async function processMessage(messageId, options = {}) {
     const autoAbortController = new AbortController();
     autoProcessControllers.set(scopeKey, { controller: autoAbortController, messageId: Number(messageId) });
     if (attemptedMessages.size > 400) attemptedMessages.clear();
-    const summary = { ok: true, messageId, chatId, blocks: blocks.length, ready: 0, unmatched: 0, failed: 0, cancelled: 0, results: [] };
+    const summary = {
+        ok: true,
+        messageId,
+        chatId,
+        blocks: blocks.length,
+        ready: 0,
+        unmatched: 0,
+        failed: 0,
+        cancelled: 0,
+        autoGenerate,
+        awaitingManual: false,
+        results: [],
+    };
     try {
         const { messageEl, buttons, aborted } = await waitForMessageAndButtons(
             messageId,
@@ -971,11 +985,11 @@ export async function processMessage(messageId, options = {}) {
                         promptPreview: preview(generated.prompt, 140),
                         message: isFullLlm
                             ? (generated.cached
-                                ? '全流程 LLM 结果命中缓存，准备交给本体生图'
-                                : `全流程 LLM 已一步生成提示词（${generated.prompt.length} 字符），准备交给本体生图`)
+                                ? `全流程 LLM 结果命中缓存，${autoGenerate ? '准备交给本体生图' : '准备写入按钮（自动生图已关闭）'}`
+                                : `全流程 LLM 已一步生成提示词（${generated.prompt.length} 字符），${autoGenerate ? '准备交给本体生图' : '准备写入按钮（自动生图已关闭）'}`)
                             : (generated.cached
-                                ? '命中提示词缓存，准备交给本体生图'
-                                : `LLM 改写完成（${generated.prompt.length} 字符），准备交给本体生图`),
+                                ? `命中提示词缓存，${autoGenerate ? '准备交给本体生图' : '准备写入按钮（自动生图已关闭）'}`
+                                : `LLM 改写完成（${generated.prompt.length} 字符），${autoGenerate ? '准备交给本体生图' : '准备写入按钮（自动生图已关闭）'}`),
                     });
                 } catch (error) {
                     const errorMessage = String(error?.message || error);
@@ -1110,28 +1124,53 @@ export async function processMessage(messageId, options = {}) {
                 blockIndex: block.index,
                 chatId,
             });
-            try {
-                clickNativeButtonForReroute(button);
-            } catch (error) {
-                summary.failed += 1;
+            if (autoGenerate) {
+                try {
+                    clickNativeButtonForReroute(button);
+                } catch (error) {
+                    summary.failed += 1;
+                    log(ctx, {
+                        messageId,
+                        blockIndex: block.index,
+                        localIndex: i,
+                        stage: 'dispatch',
+                        status: 'error',
+                        ruleName: result.rule.name,
+                        targetProfile: result.rule.targetProfile,
+                        message: `触发本体生图按钮失败：${error?.message || error}`,
+                    });
+                }
+                await sleep(40);
+            } else {
+                // Keep the registered route for the user's first manual click.
+                // The capture click guard lets that click reach st-chatu8 once,
+                // then clears the marker so later clicks re-route normally.
+                button.dataset.sirPreparedRoute = '1';
+                summary.awaitingManual = true;
                 log(ctx, {
                     messageId,
                     blockIndex: block.index,
                     localIndex: i,
                     stage: 'dispatch',
-                    status: 'error',
+                    status: 'ready',
+                    ruleId: result.rule.id,
                     ruleName: result.rule.name,
                     targetProfile: result.rule.targetProfile,
-                    message: `触发本体生图按钮失败：${error?.message || error}`,
+                    routeStage: result.decision?.stage || '',
+                    promptPreview: preview(result.prompt, 140),
+                    message: `提示词已写入图片按钮；自动生图已关闭，等待手动点击生图（${result.rule.targetProfile}）`,
                 });
             }
-            await sleep(40);
         }
         const successCount = summary.ready - summary.failed;
         summary.ok = successCount > 0;
-        toast(successCount > 0 ? 'success' : 'error', successCount > 0
-            ? `imgthink 适配器已改写 ${successCount} 张图的提示词并交给智绘姬生图`
-            : 'imgthink 适配器没有成功改写任何图片提示词');
+        if (successCount > 0) {
+            toast('success', autoGenerate
+                ? `imgthink 适配器已改写 ${successCount} 张图的提示词并交给智绘姬生图`
+                : `imgthink 适配器已改写 ${successCount} 张图的提示词；自动生图已关闭，请手动点击图片按钮生图`);
+        } else {
+            toast('error', 'imgthink 适配器没有成功改写任何图片提示词');
+        }
         return summary;
     } catch (error) {
         summary.ok = false;
@@ -1536,6 +1575,7 @@ export function syncRouteRegenButtons(ctxOverride = null) {
     const ctx = ctxOverride || getCtx();
     const root = document.getElementById('chat') || document;
     const cfg = normalizeAdapterSettings(ctx?.extensionSettings?.[SETTINGS_KEY] || {});
+    const showDecisionPanel = cfg.showDecisionPanel !== false;
     const allOwn = Array.from(root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`));
     if (!ctx || !cfg.enabled) {
         allOwn.forEach((btn) => btn.remove());
@@ -1543,6 +1583,9 @@ export function syncRouteRegenButtons(ctxOverride = null) {
         return 0;
     }
     ensureRouteRegenStyles();
+    if (!showDecisionPanel) {
+        root.querySelectorAll('.sir-route-panel').forEach((panel) => panel.remove());
+    }
     const used = new Set();
     const usedPanels = new Set();
     let created = 0;
@@ -1615,14 +1658,16 @@ export function syncRouteRegenButtons(ctxOverride = null) {
                 }
             }
         });
-        const panel = syncRoutePanel({ ctx, cfg, mesEl, messageId, message, blocks, blockButtons });
-        if (panel) usedPanels.add(panel);
+        if (showDecisionPanel) {
+            const panel = syncRoutePanel({ ctx, cfg, mesEl, messageId, message, blocks, blockButtons });
+            if (panel) usedPanels.add(panel);
+        }
     }
     for (const own of root.querySelectorAll(`button.${ROUTE_REGEN_CLASS}`)) {
         if (!used.has(own)) own.remove();
     }
     for (const panel of root.querySelectorAll('.sir-route-panel')) {
-        if (!usedPanels.has(panel)) panel.remove();
+        if (!showDecisionPanel || !usedPanels.has(panel)) panel.remove();
     }
     return created;
 }
@@ -1668,7 +1713,9 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
             toast('info', '该图尚未自动改写，请等待自动处理完成后再改用其他规则');
             return;
         }
-        toast('info', 'imgthink 适配器：该块尚未改写，正在调用 LLM 改写并按规则生图…');
+        toast('info', cfg.autoGenerate === false
+            ? 'imgthink 适配器：该块尚未改写，正在调用 LLM 改写提示词（自动生图已关闭）…'
+            : 'imgthink 适配器：该块尚未改写，正在调用 LLM 改写并按规则生图…');
         await processMessage(messageId, { force: true, ctxOverride: ctx });
         scheduleRouteRegenSync();
         return;
@@ -2009,6 +2056,12 @@ export function installPromptAdapterEngine(win = globalThis) {
                 // Programmatic clicks from the adapter itself must reach st-chatu8
                 // with the pending route already registered.
                 if (button.dataset?.sirInternalClick === '1') return;
+                // Auto-rewrite with 「自动生图」 off already prepared the route and
+                // button; let the user's first manual click consume it directly.
+                if (button.dataset?.sirPreparedRoute === '1') {
+                    delete button.dataset.sirPreparedRoute;
+                    return;
+                }
                 // Direct clicks on the native st-chatu8 button previously bypassed
                 // all routing: the host used its active profile + global anima
                 // prompt preset (e.g. Qwen model with "masterpiece, best quality,

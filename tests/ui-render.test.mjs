@@ -111,6 +111,15 @@ test('buildPaneHtml renders v3 global routing settings, base binding and expande
         assert.match(html, /画面含文字排版/);
         assert.match(html, /基底不适合硬核 R18/);
         assert.match(html, /硬核 R18/);
+        assert.match(html, /class="sir2-btn sir2-btn-sm sir2-duplicate"[^>]*>复制<\/button>/);
+        assert.match(html, /class="sir2-tabs"/);
+        assert.match(html, /data-sir-tab="rules"/);
+        assert.match(html, /data-sir-tab="model"/);
+        assert.match(html, /data-sir-tab="test"/);
+        assert.match(html, /id="sir2-auto-generate" data-global="autoGenerate" checked>/);
+        assert.match(html, /改写后自动生图（发送到 ComfyUI）/);
+        assert.match(html, /id="sir2-show-decision-panel" data-global="showDecisionPanel" checked>/);
+        assert.match(html, /决策面板/);
         assert.equal(html.includes('secret'), false, 'API keys must never be rendered in the settings pane');
     } finally {
         __test__.expandedRuleIds.clear();
@@ -280,6 +289,203 @@ test('llm_full settings card explains one-step mode, mutes Router, and host butt
         assert.equal(st.zidongdianji2, 'false');
         html = __test__.buildPaneHtml(ctx);
         assert.match(html, /开启宿主自动 LLM 生图与自动点击/);
+    } finally {
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});
+
+test('duplicateRule deep-copies every rule field, inserts a uniquely named copy after the source, and persists', () => {
+    const ctx = makeCtx();
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    let saves = 0;
+    ctx.saveSettingsDebounced = () => { saves += 1; };
+    try {
+        __test__.expandedRuleIds.clear();
+        const sourceBefore = ctx.extensionSettings['st-image-router'].rules.find((rule) => rule.id === 'qwen');
+        const first = __test__.duplicateRule('qwen');
+        assert.ok(first, 'duplicateRule returns the created rule');
+        assert.notEqual(first.id, sourceBefore.id);
+        assert.equal(first.name, 'Qwen 主规则 副本');
+        assert.equal(__test__.expandedRuleIds.has(first.id), true, 'the new copy is expanded for editing');
+        assert.ok(saves >= 1, 'duplicating persists through saveSettingsDebounced');
+
+        let cfg = ctx.extensionSettings['st-image-router'];
+        let ids = cfg.rules.map((rule) => rule.id);
+        assert.equal(ids.indexOf(first.id), ids.indexOf('qwen') + 1, 'copy is inserted right after its source');
+        assert.equal(cfg.rules.length, 4);
+        assert.equal(cfg.fallbackRuleId, 'qwen', 'fallback binding stays on the original rule');
+        assert.deepEqual(ctx.chatMetadata['st-image-router'], { baseMode: 'rule', baseRuleId: 'krea' });
+
+        const original = cfg.rules.find((rule) => rule.id === 'qwen');
+        const copy = cfg.rules.find((rule) => rule.id === first.id);
+        for (const field of ['enabled', 'priority', 'targetProfile', 'capabilityCard', 'promptRule', 'fixedPositive', 'fixedPositiveEnd', 'fixedNegative', 'useHostNegative']) {
+            assert.deepEqual(copy[field], original[field], `copied field ${field}`);
+        }
+        assert.deepEqual(copy.match, original.match);
+        assert.deepEqual(copy.override, original.override);
+        assert.deepEqual(copy.baseReject, original.baseReject);
+
+        const second = __test__.duplicateRule('qwen');
+        assert.equal(second.name, 'Qwen 主规则 副本 2', 'repeated copies get a numbered suffix');
+        cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.rules.length, 5);
+        ids = cfg.rules.map((rule) => rule.id);
+        assert.equal(ids.indexOf(second.id), ids.indexOf('qwen') + 1);
+        assert.equal(cfg.rules.filter((rule) => rule.name.startsWith('Qwen 主规则 副本')).length, 2);
+
+        // Mutating the copy must never leak into the original rule.
+        const savedCopy = cfg.rules.find((rule) => rule.id === first.id);
+        const savedOriginal = cfg.rules.find((rule) => rule.id === 'qwen');
+        savedCopy.name = '改名';
+        savedCopy.match.anyOf.push('突变');
+        savedCopy.match.allOf.push(['突变']);
+        savedCopy.override.when.fieldsNonEmpty.push('突变');
+        savedCopy.override.reason = '突变';
+        savedCopy.baseReject.when.anyOf.push('突变');
+        savedCopy.fixedPositive = '突变';
+        savedCopy.keywords.push('突变');
+        assert.equal(savedOriginal.name, 'Qwen 主规则');
+        assert.deepEqual(savedOriginal.match.anyOf, ['写实', '海报']);
+        assert.deepEqual(savedOriginal.match.allOf, []);
+        assert.deepEqual(savedOriginal.override.when.fieldsNonEmpty, ['画面文字']);
+        assert.equal(savedOriginal.override.reason, '画面含文字排版');
+        assert.deepEqual(savedOriginal.baseReject.when.anyOf, ['硬核', 'R18']);
+        assert.equal(savedOriginal.fixedPositive, 'cinematic, masterpiece');
+        assert.deepEqual(savedOriginal.keywords, []);
+    } finally {
+        __test__.expandedRuleIds.clear();
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});
+
+test('settings pane uses compact sub-tabs, foldable rule sections and remembers fold/tab state', () => {
+    const ctx = makeCtx();
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    const panelTag = (markup, name) => (markup.match(new RegExp(`<div[^>]*data-sir-panel="${name}"[^>]*>`)) || [''])[0];
+    const qwenBlock = (markup) => {
+        const start = markup.indexOf('data-rule-id="qwen"');
+        const end = markup.indexOf('data-rule-id="krea"');
+        return start >= 0 && end > start ? markup.slice(start, end) : '';
+    };
+    try {
+        __test__.expandedRuleIds.clear();
+        __test__.ruleFoldState.clear();
+        __test__.expandedRuleIds.add('qwen');
+        __test__.switchPaneTab('rules');
+
+        let html = __test__.buildPaneHtml(ctx);
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'rules')), false, 'rules tab is visible by default');
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'model')), true, 'model tab is hidden by default');
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'test')), true, 'test/log tab is hidden by default');
+        assert.match(html, /class="sir2-tab sir2-tab-active" id="sir2-tab-btn-rules"/);
+        assert.match(html, /id="sir2-collapse-all"/);
+
+        let qwen = qwenBlock(html);
+        assert.match(qwen, /<details class="sir2-rule-fold" data-rule-fold="match" open>/, 'match is open by default');
+        assert.match(qwen, /<details class="sir2-rule-fold" data-rule-fold="capability">/, 'capability starts collapsed');
+        assert.match(qwen, /<details class="sir2-rule-fold" data-rule-fold="override">/, 'override starts collapsed');
+        assert.match(qwen, /<details class="sir2-rule-fold" data-rule-fold="baseReject">/, 'baseReject starts collapsed');
+        assert.match(qwen, /<details class="sir2-rule-fold" data-rule-fold="prompt">/, 'prompt starts collapsed');
+        assert.match(qwen, /sir2-fold-tag-accent">已启用<\/span>/);
+        assert.match(qwen, /→ qwen<\/span>/);
+        assert.match(qwen, /sir2-duplicate/);
+
+        __test__.ruleFoldState.set('qwen:override', true);
+        html = __test__.buildPaneHtml(ctx);
+        qwen = qwenBlock(html);
+        assert.match(qwen, /<details class="sir2-rule-fold" data-rule-fold="override" open>/, 'fold open state is remembered per rule');
+
+        __test__.switchPaneTab('model');
+        assert.equal(__test__.getActivePaneTab(), 'model');
+        html = __test__.buildPaneHtml(ctx);
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'rules')), true);
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'model')), false);
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'test')), true);
+        assert.match(html, /class="sir2-tab sir2-tab-active" id="sir2-tab-btn-model"/);
+
+        __test__.switchPaneTab('test');
+        html = __test__.buildPaneHtml(ctx);
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'test')), false);
+        assert.equal(/\bhidden\b/.test(panelTag(html, 'rules')), true);
+        assert.match(html, /id="sir2-tester-input"/);
+        assert.match(html, /id="sir2-logs"/);
+
+        __test__.collapseAllRules();
+        assert.equal(__test__.expandedRuleIds.size, 0);
+        html = __test__.buildPaneHtml(ctx);
+        assert.equal(html.includes('sir2-rule-expanded'), false, 'collapse-all closes every rule card');
+    } finally {
+        __test__.expandedRuleIds.clear();
+        __test__.ruleFoldState.clear();
+        __test__.switchPaneTab('rules');
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});
+
+test('autoGenerate defaults to on, persists off through the global switch and updates the hero status', () => {
+    const ctx = makeCtx();
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        let cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.autoGenerate, true, 'existing configs keep automatic generation by default');
+        let html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /<div class="sir2-auto-note" id="sir2-auto-mode">/);
+        assert.match(html, /改写后自动生图（发送到 ComfyUI）/);
+
+        const st = ctx.extensionSettings['st-chatu8'];
+        st.autoLLMImageGen = 'true';
+        st.zidongdianji = 'true';
+        st.zidongdianji2 = 'true';
+        __test__.setGlobalField({ dataset: { global: 'autoGenerate' }, type: 'checkbox', checked: false });
+        cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.autoGenerate, false);
+        assert.equal(st.autoLLMImageGen, 'false', 'host auto LLM generation is switched off together');
+        assert.equal(st.zidongdianji, 'false', 'host auto click is switched off together');
+        assert.equal(st.zidongdianji2, 'false', 'host permanent auto click is switched off together');
+        html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /<input type="checkbox" id="sir2-auto-generate" data-global="autoGenerate">/);
+        assert.match(html, /<div class="sir2-auto-note sir2-auto-note-off" id="sir2-auto-mode">/);
+        assert.match(html, /仅自动改写，不自动发送 ComfyUI/);
+        assert.match(html, /自动生图已关闭|只改写、不发送 ComfyUI/);
+
+        __test__.setGlobalField({ dataset: { global: 'autoGenerate' }, type: 'checkbox', checked: true });
+        assert.equal(ctx.extensionSettings['st-image-router'].autoGenerate, true);
+        html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /<input type="checkbox" id="sir2-auto-generate" data-global="autoGenerate" checked>/);
+    } finally {
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});
+
+test('showDecisionPanel defaults on and persists off / on through the global switch', () => {
+    const ctx = makeCtx();
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        let cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.showDecisionPanel, true, 'per-image decision panels stay enabled for existing configs');
+        let html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /id="sir2-show-decision-panel" data-global="showDecisionPanel" checked>/);
+
+        __test__.setGlobalField({ dataset: { global: 'showDecisionPanel' }, type: 'checkbox', checked: false });
+        cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.showDecisionPanel, false);
+        html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /<input type="checkbox" id="sir2-show-decision-panel" data-global="showDecisionPanel">/);
+        assert.match(html, /隐藏这些决策面板，自动改写与生图路由不受影响/);
+
+        __test__.setGlobalField({ dataset: { global: 'showDecisionPanel' }, type: 'checkbox', checked: true });
+        cfg = ctx.extensionSettings['st-image-router'];
+        assert.equal(cfg.showDecisionPanel, true);
+        html = __test__.buildPaneHtml(ctx);
+        assert.match(html, /<input type="checkbox" id="sir2-show-decision-panel" data-global="showDecisionPanel" checked>/);
     } finally {
         if (previousST === undefined) delete globalThis.SillyTavern;
         else globalThis.SillyTavern = previousST;
