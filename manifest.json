@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "local",
-    "version": "3.0.0",
+    "version": "3.0.1",
     "description": "读取智绘姬正文里的 <imgthink> 规划块，按三阶段或全流程 LLM 路由选择目标模型与规则，支持每条规则固定正负面提示词、单图决策与重画，再交给智绘姬本体生图并插图。",
     "homePage": "https://github.com/tanght233/st-image-router",
     "auto_update": true

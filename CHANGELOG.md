@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.1 — 2026-12-24
+
+- 宿主参数面板补丁升级到 V3（`SIR_GENPARAMS_PROMPT_FIX_V3`）：旧 V2 只修正 `genParams.model`，导致“查看生成参数”里的“实际提示词/负面提示词/提示词预设”仍显示宿主拦截前的全局 `anima` 预设拼接结果。V3 通过 `globalThis.__SIR_ROUTE_INFO_BY_PROMPT__`（待路由创建时登记最终正负面、规则名、模型）同时覆盖 `resolvedPrompt`、`negativePrompt`、`yushe`，并移除已不实的 `promptTriggers/promptReplaceId/yusheRandom`；保留旧 `__SIR_MODEL_BY_PROMPT__` 仅模型回退。`--apply` 会自动从 V1/V2 补丁的干净备份迁移到 V3。说明：实际发往 ComfyUI 的提示词在 3.0.0 已正确；此次修正的是“查看生成参数”显示与保存的 genParams。真实环境更新插件后需在服务端运行一次 `node patch-chatu8-host.mjs --apply`，并刷新页面；历史图片的旧参数记录不回溯。
+
 ## 3.0.0 — 路由管线 v3（2026-12-24）
 
 - 新增纯逻辑 `router.js` 与三阶段路由：阶段 1 硬覆盖 `override` / 基底短板 `baseReject`；阶段 2 `hybrid` 角色卡/会话基底直通；阶段 3 独立快速 Router LLM 读能力卡做白名单 JSON 选模，失败自动降级增强规则引擎与最终兜底。

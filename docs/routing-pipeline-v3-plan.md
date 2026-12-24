@@ -677,7 +677,7 @@ Router 输出绝不拼接进最终提示词；Rewriter 不会因为 LLM 路由�
 
 ### 14.2 验证结果
 
-- `npm.cmd test`（本机 PowerShell 禁止 `npm.ps1` 脚本，使用 `.cmd` 入口）：**96 项全部通过**（含第 15 节的全流程 LLM 扩展测试与规则固定提示词测试）。
+- `npm.cmd test`（本机 PowerShell 禁止 `npm.ps1` 脚本，使用 `.cmd` 入口）：**98 项全部通过**（含第 15 节的全流程 LLM 扩展测试、规则固定提示词与宿主补丁 V3 测试）。
 - 新增 19 项纯路由测试 + 19 项引擎路由集成测试 + 4 项 UI 渲染/字段处理器测试，以及固定正负面组合、拦截器规则固定提示词/宿主负面 opt-in 测试；原 51 项回归全部通过（其中默认版本/导出格式断言随 v3 更新）。
 - 自动流程集成测试用假 DOM/fetch 验证：基底命中只调用 Rewriter 一次、不调用 Router；无基底时 Router → Rewriter 两次调用且记录 `stage: "llm"`；决策写入 `message.extra.stImageRouter.blocks["swipe:block"]`；原生按钮被点击。
 - 手动指定规则集成测试验证：只调用一次 Rewriter（使用目标规则 `promptRule`），不调用 Router；只替换目标块 `</imgthink>` 后的提示词，其它块与原 imgthink 保持不变；同步 `swipes[swipe_id]`、保存聊天、登记目标路由并点击原生按钮；Rewriter 等待期间切换 swipe 时丢弃结果、不改消息、不点击、不写决策。
@@ -746,13 +746,22 @@ Router 输出绝不拼接进最终提示词；Rewriter 不会因为 LLM 路由�
   - `sir-rule-qwen-nl`：三个字段空，`useHostNegative=false`（不继承 Anima UCP 的 `photo, realism`）
   - `sir-rule-realistic-krea2`：三个字段空，`useHostNegative=false`
   - `sir-rule-anime-anima`：`fixedPositive = "masterpiece, best quality, score_7, safe"`；`fixedPositiveEnd = "best quality, amazing quality, very aesthetic, absurdres"`；`fixedNegative = "worst quality, low quality, score_1, score_2, score_3, artist name"`；`useHostNegative = true`（延续宿主 UCP + 预设负面）。把宿主预设误放在 `fixedPrompt_end` 的 `worst quality, … artist name` 移到固定负面；未修改宿主设置。
-- 测试：`workflow.test.mjs` 新增 `composeRulePrompts` 组合/去重/空值；`interceptor-adapter.test.mjs` 新增规则固定正负面与 opt-in 宿主负面/不继承宿主 UCP 的渲染断言；`engine-routing.test.mjs` 断言自动/手动 pending 路由带上固定字段；`router.test.mjs`、`adapter.test.mjs`、`ui-render.test.mjs` 覆盖规范化、导入导出、迁移与 UI 持久化。当前全量 **96/96 通过**。
+- 测试：`workflow.test.mjs` 新增 `composeRulePrompts` 组合/去重/空值；`interceptor-adapter.test.mjs` 新增规则固定正负面与 opt-in 宿主负面/不继承宿主 UCP 的渲染断言；`engine-routing.test.mjs` 断言自动/手动 pending 路由带上固定字段；`router.test.mjs`、`adapter.test.mjs`、`ui-render.test.mjs` 覆盖规范化、导入导出、迁移与 UI 持久化。当前全量 **98/98 通过**。
 - 一次性迁移：`normalizeAdapterSettings` 增加 `fixedPromptDefaultsVersion: 1`。若配置缺少该标记且三条默认规则没有任何固定字段（旧页面保存后可能字段缺失/为空），会自动补齐 Anima 的固定正负面默认值；若用户已经填过任意固定字段则不覆盖。`initRouterUI` 在检测到需要迁移时把规范化结果写回 `ctx.extensionSettings[SETTINGS_KEY]` 并调用 `saveSettingsDebounced()`；之后用户主动清空字段不会被再回填。实测旧标签页曾在 00:45:50、00:48:31、00:52:58 多次把 `settings.json` 的字段覆盖为空；依赖迁移与界面初始化保存，刷新页面后即可稳定生效。
 
 ### 15.6 修复：直接点原生“生成图片”绕过路由，Qwen 模型套上 Anima 固定词
 
 - 现象：全流程 LLM 模式下，部分图片的实际请求是 Qwen 模型但提示词以 `masterpiece, best quality, score_7, safe` 开头、以 `worst quality, ... artist name, best quality, amazing quality, very aesthetic, absurdres` 结尾，看起来像“全流程 LLM 都写成 Anima 格式”。
 - 定位：该请求在日志中没有 `stage=route ... 已发送至 ComfyUI`，聊天决策也没有更新；ComfyUI 历史显示 Qwen 模型 + 主提示词为某 Krea2 块保存的 “Under a burlap awning...”。当前宿主 `comfyui_profile_id=qwen`、`yusheid_comfyui=anima`，宿主直出时 `zhengmian()` 会拼 `masterpiece, best quality, score_7, safe` + 主词 + `fixedPrompt_end` + `AQT_comfyui`，因此是**直接点击原生按钮**没有 pending 路由，绕过适配器由宿主直出；不是 full_llm promptRule 或规则固定词串了 Qwen。
-- 修复：`engine.js` 的 capture 阶段 click 守卫在原有占位符拦截之后，识别非内部的原生 `button.image-tag-button` 点击：找到对应消息/生图块后 `preventDefault + stopPropagation`，调用 `handleRouteRegenClick(messageId, block.index, button, null, {})`，按当前 `routingMode` 重新路由（`llm_full` 会重新一步选模+写词，其它模式按规则/Router/复用校验处理），并写入 pending 路由后再触发内层生成。适配器自动流程与手动/面板触发的内部点击统一通过 `clickNativeButtonForReroute()` 设置 `dataset.sirInternalClick='1'` 并在 click 返回后清除，capture 守卫识别该标记直接放行，避免递归拦截。测试补充点击瞬间的内部标记与清理断言；全量 96/96 通过。
+- 修复：`engine.js` 的 capture 阶段 click 守卫在原有占位符拦截之后，识别非内部的原生 `button.image-tag-button` 点击：找到对应消息/生图块后 `preventDefault + stopPropagation`，调用 `handleRouteRegenClick(messageId, block.index, button, null, {})`，按当前 `routingMode` 重新路由（`llm_full` 会重新一步选模+写词，其它模式按规则/Router/复用校验处理），并写入 pending 路由后再触发内层生成。适配器自动流程与手动/面板触发的内部点击统一通过 `clickNativeButtonForReroute()` 设置 `dataset.sirInternalClick='1'` 并在 click 返回后清除，capture 守卫识别该标记直接放行，避免递归拦截。测试补充点击瞬间的内部标记与清理断言；全量 98/98 通过。
+
+### 15.7 修复：“查看生成参数”仍显示宿主 Anima 预设/提示词（宿主补丁 V3）
+
+- 现象：Qwen 规则生成后，“查看生成参数”显示模型 `Qwen\qwen_image_2.1_int8_convrot.safetensors`、提示词预设 `anima`、实际提示词以 `masterpiece, best quality, score_7, safe,...` 开头；用户误以为把 Anima 固定词拼到了 Qwen。
+- 定位：ComfyUI 历史中 03:54:02 的 Qwen 请求实际 positive 为 `In a warm vintage Beijing siheyuan study...`（771 字符，无 Anima 前缀/后缀），适配器日志 `stage=route success` 的 preview 也是该文本。宿主 `comfyuigenerate` 先用全局 `yushe.anima + AQT/UCP` 组合出 host prompt，随后调用 `buildGenParams()` 生成面板/入库参数，最后才 fetch；旧宿主补丁 V2 只覆盖 `result.model`，`resolvedPrompt / negativePrompt / yushe` 仍是宿主拦截前的值。
+- 修复：`interceptor.js` 增加 `globalThis.__SIR_ROUTE_INFO_BY_PROMPT__`，在 `registerPendingRoute` 时登记最终 `prompt / negative / model / ruleId / ruleName / targetProfile`（由 `engine.js` 用 `composeRulePrompts` + `useHostNegative` 预计算，保存在 pending 的 `resolvedPositive/resolvedNegative`）；宿主补丁 V3（`SIR_GENPARAMS_PROMPT_FIX_V3`）在 `buildGenParams()` 中匹配该表并覆盖 `result.model / resolvedPrompt / negativePrompt / yushe`（预设显示为 `st-image-router · <规则名>`），同时删除不实的 `promptTriggers/promptReplaceId/yusheRandom`。保留 `__SIR_MODEL_BY_PROMPT__` 仅模型回退。
+- 迁移：`patch-chatu8-host.mjs` 支持从 V1/V2 旧补丁自动用 `.sir-patch-backup/` 干净备份迁移到 V3；`--status` 增加 `previousV2`。本机复刻环境已在 15:08 应用 V3（两个宿主 JS 均 `patched: true`，`migratedFromV2: true`）。
+- 测试：`host-patch.test.mjs` 新增 V3 面板字段覆盖与 V2→V3 迁移测试；`interceptor-adapter.test.mjs`、`engine-routing.test.mjs` 断言 rich prompt info 登记。全量 **98/98 通过**。
+- 注意：实际发给 ComfyUI 的提示词在 3.0.0 已正确，但真实环境更新插件后需在服务端执行一次 `node patch-chatu8-host.mjs --apply` 才能更新“查看生成参数”显示；旧图的历史参数记录不会回溯。版本升至 `3.0.1`。
 - 验证建议：刷新页面后直接点原生“生成图片”按钮，应能看到 `stage=manual-route` 后紧跟 `stage=route` 日志，Qwen 请求不再带 Anima 固定前缀/后缀；如果仍看到 Anima 前缀，检查日志是否缺少 `stage=route`（说明页面仍是旧 `engine.js` 或未刷新）。
 - 注意：固定提示词在点击生图时由拦截器拼接，修改固定字段不会自动重写已保存的历史提示词/图片；需对图片重新路由重画。Rewriter 主提示词缓存键不包含固定字段（主提示词不依赖它们），规则固定字段改动后 pending 路由直接用新值。Anima 的 `promptRule` 仍要求 LLM 输出质量/画风标签，若 LLM 重复输出与固定词相同的标签，组合时自动去掉重复项。

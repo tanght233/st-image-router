@@ -27,6 +27,7 @@ import {
 export const ROUTER_INSTALL_FLAG = '__stImageRouterFetchInstalled';
 export const ABORT_PROBE_FLAG = '__stImageRouterAbortProbeInstalled';
 export const ROUTED_MODEL_MAP_KEY = '__SIR_MODEL_BY_PROMPT__';
+export const ROUTED_PROMPT_INFO_MAP_KEY = '__SIR_ROUTE_INFO_BY_PROMPT__';
 export { ROUTE_EVENT };
 
 const signalOriginStacks = new WeakMap();
@@ -56,6 +57,8 @@ export function registerPendingRoute(entry) {
         fixedPositiveEnd: String(entry.fixedPositiveEnd ?? '').trim(),
         fixedNegative: String(entry.fixedNegative ?? '').trim(),
         useHostNegative: entry.useHostNegative === true || entry.useHostNegative === 'true',
+        resolvedPositive: String(entry.resolvedPositive ?? ''),
+        resolvedNegative: String(entry.resolvedNegative ?? ''),
         messageId: entry.messageId,
         blockIndex: entry.blockIndex,
         chatId: String(entry.chatId ?? ''),
@@ -64,6 +67,7 @@ export function registerPendingRoute(entry) {
     pendingRoutes.push(record);
     if (pendingRoutes.length > 80) pendingRoutes.splice(0, pendingRoutes.length - 80);
     registerRoutedModel(record.prompt, record.model);
+    registerRoutedPromptInfo(record);
     return record;
 }
 
@@ -89,8 +93,41 @@ function registerRoutedModel(prompt, model) {
     } catch { /* ignore */ }
 }
 
+/**
+ * Share the final composed prompt/negative/rule with st-chatu8's
+ * buildGenParams() host patch (V3). buildGenParams runs BEFORE the fetch
+ * interceptor rewrites the ComfyUI graph, so it must be registered when the
+ * pending route is created. Keyed by the raw pending prompt; the host patch
+ * matches it as a substring of the host-composed outgoing prompt.
+ */
+function registerRoutedPromptInfo(record) {
+    try {
+        const key = canonicalizePromptForMatch(record?.prompt || '');
+        const model = String(record?.model ?? '').trim();
+        const prompt = String(record?.resolvedPositive ?? '').trim() || String(record?.prompt ?? '').trim();
+        if (!key || (!prompt && !model)) return;
+        if (!globalThis[ROUTED_PROMPT_INFO_MAP_KEY] || typeof globalThis[ROUTED_PROMPT_INFO_MAP_KEY] !== 'object') {
+            globalThis[ROUTED_PROMPT_INFO_MAP_KEY] = {};
+        }
+        const map = globalThis[ROUTED_PROMPT_INFO_MAP_KEY];
+        map[key] = {
+            model,
+            prompt,
+            negative: String(record?.resolvedNegative ?? '').trim(),
+            ruleId: String(record?.ruleId ?? ''),
+            ruleName: String(record?.ruleName ?? ''),
+            targetProfile: String(record?.targetProfile ?? ''),
+        };
+        const keys = Object.keys(map);
+        if (keys.length > 150) {
+            for (let i = 0; i < keys.length - 150; i += 1) delete map[keys[i]];
+        }
+    } catch { /* ignore */ }
+}
+
 export function clearPendingRoutes() {
     pendingRoutes.length = 0;
+    try { delete globalThis[ROUTED_PROMPT_INFO_MAP_KEY]; } catch { /* ignore */ }
 }
 
 export function getPendingRoutes() {

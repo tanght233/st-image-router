@@ -8,6 +8,7 @@ import {
     ANCHOR,
     LEGACY_MARKER,
     MARKER,
+    PREVIOUS_V2_MARKER,
     applyHostPatch,
     restoreHostPatch,
     getHostPatchStatus,
@@ -147,10 +148,11 @@ function makeRuntimeHost() {
     return { dir, body };
 }
 
-function loadBuildGenParams(fileText, modelMap) {
+function loadBuildGenParams(fileText, modelMap, infoMap = undefined) {
     const sandbox = { console };
     sandbox.globalThis = sandbox;
     sandbox.__SIR_MODEL_BY_PROMPT__ = modelMap;
+    sandbox.__SIR_ROUTE_INFO_BY_PROMPT__ = infoMap;
     vm.runInNewContext(`${fileText}\n;globalThis.__buildGenParams = buildGenParams;`, sandbox);
     return sandbox.__buildGenParams;
 }
@@ -214,6 +216,87 @@ test('applyHostPatch migrates a legacy V1 (after-return) patch using its backup'
         const buildGenParams = loadBuildGenParams(text, { 'the final prompt': 'routed.safetensors' });
         const out = buildGenParams('ComfyUI', { model: 'top-level.safetensors', resolvedPrompt: 'the final prompt' });
         assert.equal(out.model, 'routed.safetensors');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('patched buildGenParams V3 reports final adapter prompts, negative and rule label', () => {
+    const { dir } = makeRuntimeHost();
+    try {
+        applyHostPatch(dir);
+        const patchedText = fs.readFileSync(path.join(dir, 'index.js'), 'utf8');
+        const qwenModel = 'Qwen\\qwen_image_2.1_int8_convrot.safetensors';
+        const rawPrompt = 'In a warm vintage Beijing siheyuan study on a winter afternoon, a young man and woman sit on a sofa.';
+        const actualPositive = 'cinematic, ' + rawPrompt + ', film grain';
+        const infoMap = {
+            [rawPrompt]: {
+                model: qwenModel,
+                prompt: actualPositive,
+                negative: 'deformed, lowres',
+                ruleId: 'sir-rule-qwen-nl',
+                ruleName: '常规写实 / 海报排版 → Qwen-Image-2.1（英文自然语言）',
+                targetProfile: 'qwen',
+            },
+        };
+        const buildGenParams = loadBuildGenParams(patchedText, {}, infoMap);
+        const result = buildGenParams('ComfyUI', {
+            model: 'host-krea.safetensors',
+            yushe: 'anima',
+            yusheRandom: true,
+            promptTriggers: 'host trigger summary',
+            promptReplaceId: '默认',
+            resolvedPrompt: 'masterpiece, best quality, score_7, safe, ' + rawPrompt + ', worst quality, artist name, best quality, amazing quality',
+            negativePrompt: 'host negative',
+            width: 1024,
+            steps: 8,
+        });
+        assert.equal(result.model, qwenModel);
+        assert.equal(result.resolvedPrompt, actualPositive);
+        assert.equal(result.negativePrompt, 'deformed, lowres');
+        assert.equal(result.yushe, 'st-image-router · 常规写实 / 海报排版 → Qwen-Image-2.1（英文自然语言）');
+        assert.equal('promptTriggers' in result, false);
+        assert.equal('promptReplaceId' in result, false);
+        assert.equal('yusheRandom' in result, false);
+        assert.equal(result.width, 1024);
+        assert.equal(result.steps, 8);
+
+        // Empty adapter negative removes the host's misleading negative prompt field.
+        const emptyNegMap = { [rawPrompt]: { model: qwenModel, prompt: rawPrompt, negative: '', ruleName: 'Qwen rule', targetProfile: 'qwen' } };
+        const build2 = loadBuildGenParams(patchedText, {}, emptyNegMap);
+        const r2 = build2('ComfyUI', { model: 'host.safetensors', resolvedPrompt: 'anima prefix, ' + rawPrompt + ', suffix', negativePrompt: 'host negative' });
+        assert.equal(r2.resolvedPrompt, rawPrompt);
+        assert.equal('negativePrompt' in r2, false);
+        assert.equal(r2.yushe, 'st-image-router · Qwen rule');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('applyHostPatch migrates a previous V2 model-only patch using its backup', () => {
+    const { dir, body } = makeRuntimeHost();
+    try {
+        const oldV2 = body.replace(
+            ANCHOR,
+            `/* ${PREVIOUS_V2_MARKER}: report the model actually routed by st-image-router */\n  try { if (result.backend === "ComfyUI") result.model = "old-v2"; } catch (e) {}\n  ${ANCHOR}`,
+        );
+        fs.writeFileSync(path.join(dir, 'index.js'), oldV2, 'utf8');
+        const backupDir = path.join(dir, '.sir-patch-backup');
+        fs.mkdirSync(backupDir, { recursive: true });
+        fs.writeFileSync(path.join(backupDir, 'index.js.orig'), body, 'utf8');
+
+        const before = getHostPatchStatus(dir);
+        assert.equal(before[0].patched, false);
+        assert.equal(before[0].previousV2, true);
+
+        const results = applyHostPatch(dir);
+        assert.equal(results[0].status, 'patched');
+        assert.equal(results[0].migratedFromV2, true);
+        const text = fs.readFileSync(path.join(dir, 'index.js'), 'utf8');
+        assert.ok(text.includes(MARKER));
+        assert.equal(text.includes(PREVIOUS_V2_MARKER), false);
+        assert.equal(text.split(ANCHOR).length - 1, 1);
+        assert.equal(fs.readFileSync(path.join(backupDir, 'index.js.orig'), 'utf8'), body);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }

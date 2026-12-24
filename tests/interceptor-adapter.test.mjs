@@ -8,6 +8,7 @@ import {
     planAdapterRequest,
     createPromptAdapterFetch,
     ROUTED_MODEL_MAP_KEY,
+    ROUTED_PROMPT_INFO_MAP_KEY,
 } from '../interceptor.js';
 import { PENDING_PLACEHOLDER } from '../adapter.js';
 import { KREA_TPL, ANIMA_TPL, makeFixture } from './fixtures.js';
@@ -177,7 +178,15 @@ test('per-rule fixed positive/negative prompts are composed; host negative is on
         fixedPositiveEnd: 'best quality, amazing quality, very aesthetic, absurdres',
         fixedNegative: 'worst quality, low quality, score_1, score_2, score_3, artist name',
         useHostNegative: true,
+        resolvedPositive: 'masterpiece, best quality, score_7, safe, anime main, 1girl, solo, amazing quality, very aesthetic, absurdres',
+        resolvedNegative: 'bad, lowres, worst quality, low quality, score_1, score_2, score_3, artist name',
     });
+    const infoEntry = (globalThis[ROUTED_PROMPT_INFO_MAP_KEY] || {})['anime main, 1girl, solo, best quality'];
+    assert.ok(infoEntry, 'pending route registers rich prompt info for host genParams V3');
+    assert.equal(infoEntry.prompt, 'masterpiece, best quality, score_7, safe, anime main, 1girl, solo, amazing quality, very aesthetic, absurdres');
+    assert.equal(infoEntry.negative, 'bad, lowres, worst quality, low quality, score_1, score_2, score_3, artist name');
+    assert.equal(infoEntry.ruleName, '动漫→Anima');
+    assert.equal(infoEntry.targetProfile, 'anima');
     const base = {
         urlStr: 'http://127.0.0.1:8000/api/sd/comfy/generate',
         method: 'POST',

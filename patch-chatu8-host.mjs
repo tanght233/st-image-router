@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * st-image-router host patch for st-chatu8's ComfyUI genParams.model.
+ * st-image-router host patch for st-chatu8's ComfyUI genParams.
  *
  * Why: st-chatu8 builds its genParams object (shown by "查看生成参数" and
  * saved with each image) BEFORE it calls replacepro(payload, workflowToUse).
@@ -9,12 +9,15 @@
  * model) even when the request actually ran on the target profile's model
  * (e.g. anima-base-v1.0.safetensors).
  *
- * This patch inserts a small block into buildGenParams() BEFORE its return
- * statement. The block looks up the target-profile model registered by
- * st-image-router (keyed by the final prompt in
- * globalThis.__SIR_MODEL_BY_PROMPT__) and writes it onto genParams.model for
- * ComfyUI records. It is idempotent, keeps a backup of the original file
- * under `.sir-patch-backup/`, and can be restored at any time.
+ * V3 inserts a small block into buildGenParams() BEFORE its return statement.
+ * It looks up the pending route registered by st-image-router (rich info in
+ * globalThis.__SIR_ROUTE_INFO_BY_PROMPT__, model-only fallback in
+ * globalThis.__SIR_MODEL_BY_PROMPT__) and writes the target-profile model,
+ * adapter-composed positive/negative prompt and routing rule label onto
+ * genParams, so "查看生成参数 / 实际提示词" reflects what was actually sent
+ * after the fetch interceptor rewrites the graph. It is idempotent, keeps a
+ * backup of the original file under `.sir-patch-backup/`, and can be restored
+ * at any time.
  *
  * History: V1 inserted the block AFTER the return statement, so it was dead
  * code and the panel kept showing the host's top-level MODEL_NAME. V2 inserts
@@ -39,20 +42,49 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_HOST_DIR = path.resolve(SCRIPT_DIR, '..', 'st-chatu8');
-export const MARKER = 'SIR_GENPARAMS_MODEL_FIX_V2';
+export const MARKER = 'SIR_GENPARAMS_PROMPT_FIX_V3';
+export const PREVIOUS_V2_MARKER = 'SIR_GENPARAMS_MODEL_FIX_V2';
 export const LEGACY_MARKER = 'SIR_GENPARAMS_MODEL_FIX';
 const LEGACY_MARKER_LINE = 'SIR_GENPARAMS_MODEL_FIX: report';
 export const ANCHOR = 'return Object.keys(result).length > 0 ? result : null;';
 export const BACKUP_DIR_NAME = '.sir-patch-backup';
 
 const SNIPPET = `
-  /* ${MARKER}: report the model actually routed by st-image-router */
+  /* ${MARKER}: report the routed model, final prompts and rule */
   try {
     if (result.backend === "ComfyUI") {
+      const __sirInfoMap = globalThis.__SIR_ROUTE_INFO_BY_PROMPT__;
       const __sirModelMap = globalThis.__SIR_MODEL_BY_PROMPT__;
       const __sirResolvedPrompt = String(fields && fields.resolvedPrompt || "").replace(/\\s+/g, " ").trim();
-      if (__sirModelMap && typeof __sirModelMap === "object" && __sirResolvedPrompt) {
-        let __sirBestKey = "";
+      let __sirBestKey = "";
+      let __sirInfo = null;
+      if (__sirInfoMap && typeof __sirInfoMap === "object" && __sirResolvedPrompt) {
+        for (const [__sirKey, __sirValue] of Object.entries(__sirInfoMap)) {
+          if (!__sirValue || typeof __sirValue !== "object") continue;
+          const __sirNormKey = String(__sirKey || "").replace(/\\s+/g, " ").trim();
+          if (!__sirNormKey) continue;
+          if (__sirResolvedPrompt === __sirNormKey || __sirResolvedPrompt.includes(__sirNormKey)) {
+            if (__sirNormKey.length > __sirBestKey.length) {
+              __sirBestKey = __sirNormKey;
+              __sirInfo = __sirValue;
+            }
+          }
+        }
+      }
+      if (__sirInfo) {
+        if (__sirInfo.model) result.model = String(__sirInfo.model);
+        if (__sirInfo.prompt) result.resolvedPrompt = String(__sirInfo.prompt);
+        if (__sirInfo.negative) {
+          result.negativePrompt = String(__sirInfo.negative);
+        } else {
+          delete result.negativePrompt;
+        }
+        const __sirRuleLabel = String(__sirInfo.ruleName || __sirInfo.ruleId || __sirInfo.targetProfile || "");
+        if (__sirRuleLabel) result.yushe = "st-image-router · " + __sirRuleLabel;
+        delete result.promptTriggers;
+        delete result.promptReplaceId;
+        delete result.yusheRandom;
+      } else if (__sirModelMap && typeof __sirModelMap === "object" && __sirResolvedPrompt) {
         let __sirBestModel = "";
         for (const [__sirKey, __sirModel] of Object.entries(__sirModelMap)) {
           if (!__sirModel) continue;
@@ -69,7 +101,7 @@ const SNIPPET = `
       }
     }
   } catch (__sirPatchError) {
-    console.warn("[st-image-router] 修正 ComfyUI 生成参数模型名失败:", __sirPatchError);
+    console.warn("[st-image-router] 修正 ComfyUI 生成参数失败:", __sirPatchError);
   }`;
 
 /** Files to patch: the manifest's loaded JS plus the conventional index.js copy. */
@@ -114,10 +146,12 @@ export function getHostPatchStatus(hostDir = DEFAULT_HOST_DIR) {
         const text = readText(filePath);
         const installed = text.includes(MARKER);
         const legacyBroken = isLegacyPatched(text);
+        const previousV2 = !installed && text.includes(PREVIOUS_V2_MARKER);
         return {
             file: filePath,
             relative: path.relative(hostDir, filePath),
             patched: installed,
+            previousV2,
             legacyBroken,
             backup: fs.existsSync(backupPath(hostDir, filePath)),
             anchorCount: text.split(ANCHOR).length - 1,
@@ -143,18 +177,24 @@ export function applyHostPatch(hostDir = DEFAULT_HOST_DIR) {
         const backup = backupPath(hostDir, filePath);
         let baseText = text;
         let migrated = false;
-        if (isLegacyPatched(text)) {
-            // V1 was inserted after the return statement (unreachable). Recover
-            // the clean original from the backup instead of stacking snippets.
+        let migratedFromLegacy = false;
+        let migratedFromV2 = false;
+        const legacyV1 = isLegacyPatched(text);
+        const previousV2 = !text.includes(MARKER) && text.includes(PREVIOUS_V2_MARKER);
+        if (legacyV1 || previousV2) {
+            // Older patches must be migrated from the clean backup instead of
+            // stacking snippets; V1 was dead code and V2 only fixed the model.
             if (!fs.existsSync(backup)) {
-                throw new Error(`legacy broken patch found in ${relative} but backup is missing: ${backup}`);
+                throw new Error(`previous patch found in ${relative} but backup is missing: ${backup}`);
             }
             const backupText = readText(backup);
-            if (backupText.includes(LEGACY_MARKER_LINE) || backupText.includes(MARKER)) {
+            if (backupText.includes(LEGACY_MARKER_LINE) || backupText.includes(PREVIOUS_V2_MARKER) || backupText.includes(MARKER)) {
                 throw new Error(`backup for ${relative} is not a clean unpatched file: ${backup}`);
             }
             baseText = backupText;
             migrated = true;
+            migratedFromLegacy = legacyV1;
+            migratedFromV2 = previousV2;
         }
         const count = baseText.split(ANCHOR).length - 1;
         if (count !== 1) {
@@ -177,7 +217,8 @@ export function applyHostPatch(hostDir = DEFAULT_HOST_DIR) {
             file: relative,
             status: 'patched',
             backup: path.relative(hostDir, backup),
-            ...(migrated ? { migratedFromLegacy: true } : {}),
+            ...(migratedFromLegacy ? { migratedFromLegacy: true } : {}),
+            ...(migratedFromV2 ? { migratedFromV2: true } : {}),
         });
     }
     return results;
@@ -205,7 +246,7 @@ export function restoreHostPatch(hostDir = DEFAULT_HOST_DIR) {
         }
         seen.add(path.basename(backup));
         const current = readText(filePath);
-        if (!current.includes(MARKER) && !isLegacyPatched(current)) {
+        if (!current.includes(MARKER) && !isLegacyPatched(current) && !current.includes(PREVIOUS_V2_MARKER)) {
             results.push({ file: relative, status: 'skipped', reason: 'not-patched' });
             continue;
         }
@@ -223,8 +264,8 @@ function printUsage() {
     console.log([
         'Usage: node patch-chatu8-host.mjs [--apply|--status|--restore] [--host <st-chatu8 dir>] [--optional]',
         '',
-        '  --apply    (default) patch st-chatu8 so ComfyUI genParams.model reflects the',
-        '             actual model sent after st-image-router workflow rewrite.',
+        '  --apply    (default) patch st-chatu8 so ComfyUI genParams reflects the routed',
+        '             model, final positive/negative prompts and rule label after st-image-router.',
         '  --status   show whether the host file is patched and whether a backup exists.',
         '  --restore  restore the patched host file from .sir-patch-backup/ (idempotent).',
         '  --host     override the st-chatu8 directory (sibling of st-image-router by default).',

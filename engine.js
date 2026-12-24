@@ -39,7 +39,7 @@ import {
     persistCharacterBinding,
 } from './adapter.js';
 import { registerPendingRoute, getPendingRoutes, canonicalizePromptForMatch } from './interceptor.js';
-import { resolveTargetModel } from './workflow.js';
+import { resolveTargetModel, composeRulePrompts, getFallbackNegativePrompt } from './workflow.js';
 import {
     prepareRoute,
     resolvePreparedRoute,
@@ -734,12 +734,23 @@ function clickNativeButtonForReroute(button) {
     }
 }
 
-function fixedPromptRouteFields(rule) {
+function fixedPromptRouteFields(rule, prompt = '', ctx = null) {
+    const stSettings = ctx?.extensionSettings?.['st-chatu8'];
+    const hostNegative = rule?.useHostNegative ? getFallbackNegativePrompt(stSettings || {}) : '';
+    const composed = composeRulePrompts({
+        prompt,
+        fixedPositive: rule?.fixedPositive || '',
+        fixedPositiveEnd: rule?.fixedPositiveEnd || '',
+        fixedNegative: rule?.fixedNegative || '',
+        hostNegative,
+    });
     return {
         fixedPositive: rule?.fixedPositive || '',
         fixedPositiveEnd: rule?.fixedPositiveEnd || '',
         fixedNegative: rule?.fixedNegative || '',
         useHostNegative: Boolean(rule?.useHostNegative),
+        resolvedPositive: composed.positive,
+        resolvedNegative: composed.negative,
     };
 }
 
@@ -1085,7 +1096,7 @@ export async function processMessage(messageId, options = {}) {
             button.dataset.sirManaged = '1';
             prepareNativeButtonForReroute(button, { prompt: result.prompt, ruleId: result.rule.id });
             registerPendingRoute({
-                ...fixedPromptRouteFields(result.rule),
+                ...fixedPromptRouteFields(result.rule, result.prompt, ctx),
                 prompt: result.prompt,
                 targetProfile: result.rule.targetProfile,
                 model: resolveTargetModel(ctx?.extensionSettings?.['st-chatu8'], result.rule.targetProfile),
@@ -1834,7 +1845,7 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
             console.warn('[st-image-router] 手动路由改写后保存聊天失败：', error);
         }
         registerPendingRoute({
-            ...fixedPromptRouteFields(rule),
+            ...fixedPromptRouteFields(rule, prompt, ctx),
             prompt,
             targetProfile: rule.targetProfile,
             model,

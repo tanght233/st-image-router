@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeAdapterSettings, parseImageBlocks } from '../adapter.js';
+import { ROUTED_PROMPT_INFO_MAP_KEY } from '../interceptor.js';
 import {
     resolveRouteForBlock,
     processMessage,
@@ -476,6 +477,14 @@ test('processMessage auto flow: active base skips Router, rewrites, stores decis
         assert.equal(pending.fixedPositiveEnd, 'sharp focus');
         assert.equal(pending.fixedNegative, 'deformed, lowres');
         assert.equal(pending.useHostNegative, false);
+        const infoMap = globalThis[ROUTED_PROMPT_INFO_MAP_KEY] || {};
+        const infoEntry = Object.values(infoMap).find((info) => info.ruleId === 'qwen' && String(info.prompt || '').includes('A realistic cinematic photo'));
+        assert.ok(infoEntry, 'rich prompt info should be registered for the host genParams patch');
+        assert.equal(infoEntry.model, pending.model);
+        assert.equal(infoEntry.prompt, 'cinematic, best quality, A realistic cinematic photo of a woman in a white shirt, soft studio light., sharp focus');
+        assert.equal(infoEntry.negative, 'deformed, lowres');
+        assert.equal(infoEntry.ruleName, 'Qwen');
+        assert.equal(infoEntry.targetProfile, 'qwen');
     } finally {
         dom.restore();
     }

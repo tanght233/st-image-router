@@ -73,9 +73,9 @@ SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面
 
 ## 宿主参数面板补丁（可选）
 
-st-chatu8 在调用 `replacepro()` **之前**就用顶层 `MODEL_NAME` 构造了 `genParams.model`，所以当 fetch 拦截器把工作流改写到 Anima / Qwen 等目标档案后，「查看生成参数」里的 `模型` 字段可能仍显示成顶层模型名（实际请求和出图不受影响，可看 ComfyUI 历史确认）。
+st-chatu8 在调用 `replacepro()` **之前**就构造了 `genParams`（包括 `model`、`resolvedPrompt`、`negativePrompt`、`yushe`），所以当 fetch 拦截器把工作流改写到 Anima / Qwen 等目标档案后，「查看生成参数」里的模型、实际提示词、负面提示词和提示词预设可能仍显示宿主拦截前的值（例如 Qwen 模型却显示全局 `anima` 预设的前缀；实际请求和出图不受影响，可看 ComfyUI 历史或适配器 `stage=route` 日志确认）。
 
-`patch-chatu8-host.mjs` 在 st-chatu8 的 `buildGenParams()` 返回前加一段查表代码：根据最终提示词读取适配器登记的 `globalThis.__SIR_MODEL_BY_PROMPT__`（由 `resolveTargetModel` 计算的目标档案实际模型），覆盖 ComfyUI 记录的 `result.model`。
+`patch-chatu8-host.mjs`（当前 V3）在 st-chatu8 的 `buildGenParams()` 返回前加一段查表代码：读取适配器在创建 pending 路由时登记的 `globalThis.__SIR_ROUTE_INFO_BY_PROMPT__`（最终正负面、规则名、目标模型），覆盖 ComfyUI 记录的 `result.model`、`result.resolvedPrompt`、`result.negativePrompt`、`result.yushe`，并移除已不实的 `promptTriggers/promptReplaceId/yusheRandom`；若旧环境只有 `__SIR_MODEL_BY_PROMPT__` 则回退到只修模型。
 
 在插件目录执行：
 
@@ -94,6 +94,7 @@ node patch-chatu8-host.mjs --restore   # 从备份还原
 - 若使用 `npm install`，`package.json` 的 `postinstall` 会自动运行 `--apply --optional`（st-chatu8 不在默认位置时会跳过）。
 - **st-chatu8 本体更新并覆盖 JS 文件后，需要重新执行 `--apply`。**
 - 补丁只修正**新生成**图片的参数记录；已经生成的历史图片不会回溯更新。
+- 从 V1/V2 旧补丁升级会自动使用 `.sir-patch-backup/` 里的干净原件迁移到 V3；若此前从未打过补丁，直接 `--apply` 即可。
 - 该补丁依赖 st-chatu8 的 `buildGenParams` 结构，若宿主结构变化锚点找不到，脚本会报错退出而不改动文件。
 
 ## 配置项默认值
@@ -140,7 +141,7 @@ st-image-router/
 │   ├── rules.example.json    # 三条示例链接规则（档案名需按本机修改）
 │   └── imgthink-prompt-module.txt
 ├── docs/routing-pipeline-v3-plan.md  # v3 方案与实施结果
-├── tests/                    # Node 内置测试框架单测（96 项）
+├── tests/                    # Node 内置测试框架单测（98 项）
 ├── CHANGELOG.md
 ├── LICENSE
 └── .github/workflows/tests.yml
@@ -158,7 +159,7 @@ node --test tests/adapter.test.mjs tests/router.test.mjs tests/engine-routing.te
 npm test
 ```
 
-当前 96 项测试覆盖：旧 51 项回归（规则集迁移/选择、占位符、拦截器、工作流模板、宿主补丁等）+ 全字段解析（含旧配置的斜杠/括号/长字段名）、结构化条件与无效正则诊断、v2→v3 迁移、规则集新字段导入导出、三阶段优先级、LLM 白名单校验与故障降级、全流程 LLM 一步模式的 JSON/规则 id/提示词格式校验与降级/缓存、规则级固定正负面组合/标签去重/宿主负面 opt-in、默认规则固定提示词一次性迁移、决策持久化/过期、角色会话绑定（真实 `writeExtensionField` 桩）、真实引擎自动流程（含 swipe 同步/竞态取消）与手动指定规则单块重画、外部 AbortSignal 取消、设置页渲染/四种模式卡片/宿主开关/字段处理器持久化、API Key 不泄露。
+当前 98 项测试覆盖：旧 51 项回归（规则集迁移/选择、占位符、拦截器、工作流模板、宿主补丁等）+ 全字段解析（含旧配置的斜杠/括号/长字段名）、结构化条件与无效正则诊断、v2→v3 迁移、规则集新字段导入导出、三阶段优先级、LLM 白名单校验与故障降级、全流程 LLM 一步模式的 JSON/规则 id/提示词格式校验与降级/缓存、规则级固定正负面组合/标签去重/宿主负面 opt-in、默认规则固定提示词一次性迁移、宿主补丁 V3 参数面板修正与 V1/V2 迁移、决策持久化/过期、角色会话绑定（真实 `writeExtensionField` 桩）、真实引擎自动流程（含 swipe 同步/竞态取消）与手动指定规则单块重画、外部 AbortSignal 取消、设置页渲染/四种模式卡片/宿主开关/字段处理器持久化、API Key 不泄露。
 
 ## 已知限制
 
