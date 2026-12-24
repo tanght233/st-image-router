@@ -149,9 +149,27 @@ function persist(ctx, nextSettings) {
     return clean;
 }
 
-function profileOptions(st, selected) {
+let profileItemsCache = null;
+
+function profileOptionItems(st) {
     const profiles = st?.comfyui_profiles || {};
-    const items = Object.keys(profiles).map((id) => {
+    const workers = st?.workers || {};
+    const ids = Object.keys(profiles);
+    const cached = profileItemsCache;
+    if (cached && cached.profiles === profiles && cached.ids.length === ids.length && ids.every((id, index) => {
+        if (cached.ids[index] !== id) return false;
+        const profile = profiles[id];
+        const key = cached.keys[index];
+        return key.profile === profile
+            && key.worker === profile?.worker
+            && key.workerid === profile?.workerid
+            && key.model === profile?.MODEL_NAME
+            && key.fallbackWorker === (profile?.worker ? null : workers[profile?.workerid]);
+    })) {
+        return cached.items;
+    }
+    const items = ids.map((id) => {
+        const profile = profiles[id];
         // Prefer the model actually baked into the profile's workflow JSON;
         // st-chatu8's profile.MODEL_NAME is often a stale/placeholder field
         // after the user switches/replaces the workflow preset.
@@ -160,9 +178,33 @@ function profileOptions(st, selected) {
         const label = model ? `${id} — ${model}` : id;
         return { value: id, label };
     });
-    if (!selected) items.unshift({ value: '', label: '— 请选择 ComfyUI 档案 —' });
-    else if (!items.some((item) => item.value === selected)) items.push({ value: selected, label: `${selected}（当前设置中已不存在）` });
-    return items.map((item) => `<option value="${escapeHtml(item.value)}"${item.value === selected ? ' selected' : ''}>${escapeHtml(item.label)}</option>`).join('');
+    profileItemsCache = {
+        profiles,
+        ids,
+        keys: ids.map((id) => {
+            const profile = profiles[id];
+            return {
+                profile,
+                worker: profile?.worker,
+                workerid: profile?.workerid,
+                model: profile?.MODEL_NAME,
+                fallbackWorker: profile?.worker ? null : workers[profile?.workerid],
+            };
+        }),
+        items,
+    };
+    return items;
+}
+
+function profileOptionsFromItems(items, selected) {
+    const list = Array.isArray(items) ? items.slice() : [];
+    if (!selected) list.unshift({ value: '', label: '— 请选择 ComfyUI 档案 —' });
+    else if (!list.some((item) => item.value === selected)) list.push({ value: selected, label: `${selected}（当前设置中已不存在）` });
+    return list.map((item) => `<option value="${escapeHtml(item.value)}"${item.value === selected ? ' selected' : ''}>${escapeHtml(item.label)}</option>`).join('');
+}
+
+function profileOptions(st, selected) {
+    return profileOptionsFromItems(profileOptionItems(st), selected);
 }
 
 function llmProfileOptions(st, selected) {
@@ -299,6 +341,25 @@ function baseStatus(ctx, cfg) {
     };
 }
 
+function hostNoticeHtml(hostAuto, hostClick) {
+    return `<div class="sir2-notice${hostAuto || hostClick ? ' sir2-notice-warn' : ''}" id="sir2-host-notice">
+        <div class="sir2-notice-head">
+          <span class="sir2-notice-title">宿主状态</span>
+          <span class="sir2-pill ${hostAuto ? 'sir2-pill-warn' : 'sir2-pill-ok'}"><span class="sir2-dot" aria-hidden="true"></span>自动 LLM 生图 ${hostAuto ? '开启（建议关闭）' : '已关闭'}</span>
+          <span class="sir2-pill ${hostClick ? 'sir2-pill-warn' : 'sir2-pill-ok'}"><span class="sir2-dot" aria-hidden="true"></span>自动点击 ${hostClick ? '开启（建议关闭）' : '已关闭'}</span>
+          <button type="button" class="sir2-btn sir2-btn-ghost sir2-btn-sm sir2-host-off-btn" id="sir2-host-off">${hostAuto || hostClick ? '关闭宿主自动 LLM 生图与自动点击' : '开启宿主自动 LLM 生图与自动点击'}</button>
+        </div>
+        <div class="sir2-hint">适配器会自己读取新消息并调用 LLM 改写；页面右上角「自动生图」关闭时只改写、不发送 ComfyUI，需手动点击图片按钮。宿主自己的自动 LLM 生图 / 自动点击建议保持关闭；请选择只输出 imgthink 的聊天预设（例如 imgthink 适配器预设）。</div>
+      </div>`;
+}
+
+function hostFlags(st) {
+    return {
+        auto: st?.autoLLMImageGen === true || st?.autoLLMImageGen === 'true',
+        click: st?.zidongdianji === true || st?.zidongdianji === 'true' || st?.zidongdianji2 === true || st?.zidongdianji2 === 'true',
+    };
+}
+
 function conditionCriteriaCount(condition) {
     const c = normalizeCondition(condition || {});
     return c.allOf.length + c.anyOf.length + c.exclude.length + c.fieldsNonEmpty.length;
@@ -334,8 +395,9 @@ function ruleFoldDetails(rule, key, titleHtml, hint, tagHtml, bodyHtml) {
         </details>`;
 }
 
-function ruleHtml(rule, index) {
+function ruleHtml(rule, index, profileItems = null) {
     const st = getStSettings(getCtx());
+    const optionItems = profileItems || profileOptionItems(st);
     const expanded = expandedRuleIds.has(rule.id);
     const summary = conditionSummaryChips(rule.match);
     const regexErrors = ruleRegexErrors(rule);
@@ -411,7 +473,7 @@ function ruleHtml(rule, index) {
         ${ruleFoldDetails(rule, 'prompt', titleLabel('目标档案与提示词', 'target · prompts'), '最终正面 = 固定正面前置 + Rewriter 主提示词 + 固定正面后置', `${promptTargetTag}${promptRuleTag}`, `
           <label class="sir2-field sir2-field-full">
             <span class="sir2-field-label">目标 ComfyUI 档案</span>
-            <select data-rule-field="targetProfile">${profileOptions(st, rule.targetProfile)}</select>
+            <select data-rule-field="targetProfile">${profileOptionsFromItems(optionItems, rule.targetProfile)}</select>
           </label>
           <div class="sir2-field-full sir2-cond-title"><b>固定提示词（本规则专属）</b> <span class="sir2-field-hint">固定负面只用于本规则；重复标签会自动去重，留空则不加</span></div>
           <label class="sir2-field sir2-field-full">
@@ -484,6 +546,7 @@ function buildPaneHtml(ctx) {
     const characterBinding = readCharacterBinding(character);
     const chatBinding = readChatBinding(ctx);
     const baseInfo = baseStatus(ctx, cfg);
+    const profileItems = profileOptionItems(st);
     const isTab = (name) => activePaneTab === name;
     return `
     <div class="sir2-wrap">
@@ -523,15 +586,7 @@ function buildPaneHtml(ctx) {
 
       <div class="sir2-tab-panel" id="sir2-tab-model" role="tabpanel" aria-labelledby="sir2-tab-btn-model" data-sir-panel="model"${isTab('model') ? '' : ' hidden'}>
 
-      <div class="sir2-notice${hostAuto || hostClick ? ' sir2-notice-warn' : ''}">
-        <div class="sir2-notice-head">
-          <span class="sir2-notice-title">宿主状态</span>
-          <span class="sir2-pill ${hostAuto ? 'sir2-pill-warn' : 'sir2-pill-ok'}"><span class="sir2-dot" aria-hidden="true"></span>自动 LLM 生图 ${hostAuto ? '开启（建议关闭）' : '已关闭'}</span>
-          <span class="sir2-pill ${hostClick ? 'sir2-pill-warn' : 'sir2-pill-ok'}"><span class="sir2-dot" aria-hidden="true"></span>自动点击 ${hostClick ? '开启（建议关闭）' : '已关闭'}</span>
-          <button type="button" class="sir2-btn sir2-btn-ghost sir2-btn-sm sir2-host-off-btn" id="sir2-host-off">${hostAuto || hostClick ? '关闭宿主自动 LLM 生图与自动点击' : '开启宿主自动 LLM 生图与自动点击'}</button>
-        </div>
-        <div class="sir2-hint">适配器会自己读取新消息并调用 LLM 改写；页面右上角「自动生图」关闭时只改写、不发送 ComfyUI，需手动点击图片按钮。宿主自己的自动 LLM 生图 / 自动点击建议保持关闭；请选择只输出 imgthink 的聊天预设（例如 imgthink 适配器预设）。</div>
-      </div>
+      ${hostNoticeHtml(hostAuto, hostClick)}
 
       <section class="sir2-section">
         <div class="sir2-section-head">
@@ -573,20 +628,18 @@ function buildPaneHtml(ctx) {
               </span>
             </label>
           </div>
-          <div class="sir2-mode-note"><span class="sir2-mode-note-label">当前生效</span>${escapeHtml(ROUTING_MODE_SUMMARY[cfg.routingMode] || ROUTING_MODE_SUMMARY.rule)}</div>
+          <div class="sir2-mode-note" id="sir2-mode-note"><span class="sir2-mode-note-label">当前生效</span>${escapeHtml(ROUTING_MODE_SUMMARY[cfg.routingMode] || ROUTING_MODE_SUMMARY.rule)}</div>
           <div class="sir2-subgrid">
             <label class="sir2-field">
               <span class="sir2-field-label">最终兜底规则 <span class="sir2-field-hint">以上方式都没选出可用规则时，最后用它；按它的目标档案和提示词规则执行（停用的规则也能作为显式兜底）。</span></span>
               <select data-global="fallbackRuleId">${fallbackRuleOptions(cfg)}</select>
             </label>
-            ${(cfg.routingMode !== 'rule' || cfg.fallbackRuleId) && !hasValidFallbackRule(cfg)
-                ? '<div class="sir2-hint">⚠ 当前规则集里没有有效的最终兜底规则；保存时会自动选一条可用规则。若整个规则集都没有可用规则，出图会明确报错。</div>'
-                : ''}
+            <div class="sir2-hint" id="sir2-fallback-warning"${(cfg.routingMode !== 'rule' || cfg.fallbackRuleId) && !hasValidFallbackRule(cfg) ? '' : ' hidden'}>⚠ 当前规则集里没有有效的最终兜底规则；保存时会自动选一条可用规则。若整个规则集都没有可用规则，出图会明确报错。</div>
           </div>
         </div>
 
         <div class="sir2-llm-cards">
-        <div class="sir2-subcard${cfg.routingMode === 'rule' || cfg.routingMode === 'llm_full' ? ' sir2-subcard-muted' : ''}">
+        <div class="sir2-subcard${cfg.routingMode === 'rule' || cfg.routingMode === 'llm_full' ? ' sir2-subcard-muted' : ''}" id="sir2-router-card">
           <div class="sir2-subcard-head">
             <h5><span class="sir2-step">2</span>Router LLM <span class="sir2-subcard-title-hint">只负责“选哪个模型”</span></h5>
             <span class="sir2-badge">需要时才调用</span>
@@ -610,11 +663,11 @@ function buildPaneHtml(ctx) {
               <input type="number" data-global="routerLlm.temperature" min="0" max="1" step="0.1" value="${escapeHtml(cfg.routerLlm.temperature)}">
             </label>
           </div>
-          ${cfg.routingMode === 'rule'
-              ? '<div class="sir2-hint sir2-subcard-note">当前选择「只按规则选模型」，Router 不会运行；之后切到上面另外两种方式即可自动生效。</div>'
+          <div class="sir2-hint sir2-subcard-note" id="sir2-router-note"${cfg.routingMode === 'rule' || cfg.routingMode === 'llm_full' ? '' : ' hidden'}>${escapeHtml(cfg.routingMode === 'rule'
+              ? '当前选择「只按规则选模型」，Router 不会运行；之后切到上面另外两种方式即可自动生效。'
               : (cfg.routingMode === 'llm_full'
-                  ? '<div class="sir2-hint sir2-subcard-note">当前选择「全流程 LLM」，选模和写词合并到 Rewriter 的一次调用中，这里不会运行；切回其他模式后此卡片配置生效。</div>'
-                  : '')}
+                  ? '当前选择「全流程 LLM」，选模和写词合并到 Rewriter 的一次调用中，这里不会运行；切回其他模式后此卡片配置生效。'
+                  : ''))}</div>
         </div>
 
         <div class="sir2-subcard">
@@ -708,7 +761,7 @@ function buildPaneHtml(ctx) {
             <input type="file" id="sir2-ruleset-file" accept=".json,application/json" hidden>
           </div>
         </div>
-        <div id="sir2-rules">${sortedRules.map((rule, index) => ruleHtml(rule, index)).join('') || '<div class="sir2-empty">还没有规则，点击“新增规则”开始配置。</div>'}</div>
+        <div id="sir2-rules">${sortedRules.map((rule, index) => ruleHtml(rule, index, profileItems)).join('') || '<div class="sir2-empty">还没有规则，点击“新增规则”开始配置。</div>'}</div>
       </section>
       </div>
 
@@ -741,6 +794,91 @@ function findRule(cfg, id) {
     return (cfg.rules || []).find((rule) => rule.id === id) || null;
 }
 
+function getRuleCard(ruleId) {
+    if (!paneRef) return null;
+    return Array.from(paneRef.querySelectorAll('.sir2-rule')).find((card) => card.dataset.ruleId === ruleId) || null;
+}
+
+function refreshRuleCounts(cfg) {
+    if (!paneRef) return;
+    const count = String((cfg?.rules || []).length);
+    paneRef.querySelectorAll('.sir2-count, .sir2-tab-count').forEach((el) => { el.textContent = count; });
+}
+
+function refreshRuleIndices() {
+    if (!paneRef) return;
+    const host = paneRef.querySelector('#sir2-rules');
+    if (!host) return;
+    const cards = Array.from(host.querySelectorAll(':scope > .sir2-rule'));
+    cards.forEach((card, index) => {
+        const el = card.querySelector('.sir2-rule-index');
+        if (el) el.textContent = String(index + 1);
+    });
+}
+
+function replaceRuleCard(ruleId) {
+    if (!paneRef) return false;
+    const ctx = getCtx();
+    if (!ctx) return false;
+    const cfg = getSettings(ctx);
+    const index = cfg.rules.findIndex((rule) => rule.id === ruleId);
+    if (index < 0) return false;
+    const card = getRuleCard(ruleId);
+    if (!card) return false;
+    card.outerHTML = ruleHtml(cfg.rules[index], index);
+    return true;
+}
+
+function refreshHostStatusUi(ctx) {
+    if (!paneRef) return;
+    const { auto, click } = hostFlags(getStSettings(ctx));
+    const notice = paneRef.querySelector('#sir2-host-notice');
+    if (notice) notice.outerHTML = hostNoticeHtml(auto, click);
+}
+
+function refreshAutoModeUi(cfg, ctx = null) {
+    if (!paneRef) return;
+    const note = paneRef.querySelector('#sir2-auto-mode');
+    if (note) {
+        const on = cfg.autoGenerate !== false;
+        note.classList.toggle('sir2-auto-note-off', !on);
+        note.innerHTML = `<span class="sir2-dot" aria-hidden="true"></span>${on ? '改写后自动生图（发送到 ComfyUI）' : '仅自动改写，不自动发送 ComfyUI'}`;
+        const hero = note.closest('.sir2-hero');
+        if (hero) hero.classList.toggle('sir2-hero-manual', !on);
+    }
+    if (ctx) refreshHostStatusUi(ctx);
+}
+
+function refreshFallbackWarningUi(cfg) {
+    if (!paneRef) return;
+    const warning = paneRef.querySelector('#sir2-fallback-warning');
+    if (!warning) return;
+    warning.hidden = !((cfg.routingMode !== 'rule' || cfg.fallbackRuleId) && !hasValidFallbackRule(cfg));
+}
+
+function refreshRoutingModeUi(ctx, cfg) {
+    if (!paneRef) return;
+    const note = paneRef.querySelector('#sir2-mode-note');
+    if (note) {
+        note.innerHTML = `<span class="sir2-mode-note-label">当前生效</span>${escapeHtml(ROUTING_MODE_SUMMARY[cfg.routingMode] || ROUTING_MODE_SUMMARY.rule)}`;
+    }
+    const routerCard = paneRef.querySelector('#sir2-router-card');
+    if (routerCard) routerCard.classList.toggle('sir2-subcard-muted', cfg.routingMode === 'rule' || cfg.routingMode === 'llm_full');
+    const routerNote = paneRef.querySelector('#sir2-router-note');
+    if (routerNote) {
+        const text = cfg.routingMode === 'rule'
+            ? '当前选择「只按规则选模型」，Router 不会运行；之后切到上面另外两种方式即可自动生效。'
+            : (cfg.routingMode === 'llm_full'
+                ? '当前选择「全流程 LLM」，选模和写词合并到 Rewriter 的一次调用中，这里不会运行；切回其他模式后此卡片配置生效。'
+                : '');
+        routerNote.textContent = text;
+        routerNote.hidden = !text;
+    }
+    refreshFallbackWarningUi(cfg);
+    const base = paneRef.querySelector('#sir2-base-status');
+    if (base) base.textContent = baseStatus(ctx, cfg).text;
+}
+
 function setGlobalField(target) {
     const ctx = getCtx();
     if (!ctx) return;
@@ -765,14 +903,13 @@ function setGlobalField(target) {
             }
         }
         persist(ctx, cfg);
-        renderPane();
+        refreshAutoModeUi(cfg, ctx);
         return;
     }
     else if (key === 'showDecisionPanel') {
         cfg.showDecisionPanel = Boolean(val);
         persist(ctx, cfg);
         try { syncRouteRegenButtons(ctx); } catch (error) { console.warn('[st-image-router] 同步决策面板失败：', error); }
-        renderPane();
         return;
     }
     else if (key === 'llm.profile') cfg.llm.profile = String(val || '默认');
@@ -785,7 +922,7 @@ function setGlobalField(target) {
     else if (key === 'routingMode') {
         cfg.routingMode = ['rule', 'llm', 'hybrid', 'llm_full'].includes(val) ? val : 'rule';
         persist(ctx, cfg);
-        renderPane();
+        refreshRoutingModeUi(ctx, cfg);
         return;
     }
     else if (key === 'fallbackRuleId') {
@@ -793,7 +930,7 @@ function setGlobalField(target) {
         cfg.defaultRuleId = cfg.fallbackRuleId;
         cfg.unmatched = cfg.fallbackRuleId ? 'fallback' : 'skip';
         persist(ctx, cfg);
-        renderPane();
+        refreshFallbackWarningUi(cfg);
         return;
     }
     persist(ctx, cfg);
@@ -870,7 +1007,8 @@ async function setBindingField(target) {
         const saved = await persistCharacterBinding(ctx, ctx.characterId);
         if (saved) toast('success', target.value ? '已保存角色卡默认基底' : '已清除角色卡默认基底');
         else toast('error', '保存角色卡默认基底失败，请查看控制台日志');
-        renderPane();
+        const status = paneRef?.querySelector('#sir2-base-status');
+        if (status) status.textContent = baseStatus(ctx, getSettings(ctx)).text;
         return;
     }
     if (kind === 'chat-base') {
@@ -881,7 +1019,8 @@ async function setBindingField(target) {
         const saved = persistChatBinding(ctx);
         if (saved) toast('success', '已保存当前会话的基底设置');
         else toast('error', '保存当前会话基底失败：未找到可用的聊天 metadata 保存接口');
-        renderPane();
+        const status = paneRef?.querySelector('#sir2-base-status');
+        if (status) status.textContent = baseStatus(ctx, getSettings(ctx)).text;
     }
 }
 
@@ -894,6 +1033,8 @@ function renderPane() {
 
 function refreshLogs() {
     if (!paneRef) return;
+    // 日志页隐藏时不做无用重建；切到「测试与日志」时再取最新内容。
+    if (activePaneTab !== 'test') return;
     const ctx = getCtx();
     const cfg = getSettings(ctx);
     const el = paneRef.querySelector('#sir2-logs');
@@ -924,7 +1065,14 @@ function addRule() {
     cfg.rules.push(newRule);
     expandedRuleIds.add(newRule.id);
     persist(ctx, cfg);
-    renderPane();
+    const host = paneRef?.querySelector('#sir2-rules');
+    if (host) {
+        host.querySelector('.sir2-empty')?.remove();
+        host.insertAdjacentHTML('beforeend', ruleHtml(newRule, cfg.rules.length - 1));
+        refreshRuleCounts(cfg);
+    } else {
+        renderPane();
+    }
 }
 
 function makeUniqueRuleCopyName(rules, rawName) {
@@ -962,7 +1110,16 @@ function duplicateRule(id) {
     cfg.rules.splice(idx + 1, 0, copy);
     expandedRuleIds.add(copy.id);
     persist(ctx, cfg);
-    renderPane();
+    if (paneRef) {
+        const sourceCard = getRuleCard(id);
+        if (sourceCard) {
+            sourceCard.insertAdjacentHTML('afterend', ruleHtml(copy, idx + 1));
+            refreshRuleIndices();
+            refreshRuleCounts(cfg);
+        } else {
+            renderPane();
+        }
+    }
     toast('success', `已复制规则「${source.name || '未命名规则'}」为「${copy.name}」`);
     return copy;
 }
@@ -975,7 +1132,20 @@ function deleteRule(id) {
     expandedRuleIds.delete(id);
     forgetRuleUiState(id);
     persist(ctx, cfg);
-    renderPane();
+    if (paneRef) {
+        const card = getRuleCard(id);
+        if (card) card.remove();
+        const host = paneRef.querySelector('#sir2-rules');
+        if (host) {
+            if (!host.querySelector('.sir2-rule')) {
+                host.innerHTML = '<div class="sir2-empty">还没有规则，点击“新增规则”开始配置。</div>';
+            }
+            refreshRuleIndices();
+            refreshRuleCounts(cfg);
+        } else {
+            renderPane();
+        }
+    }
 }
 
 function moveRule(id, direction) {
@@ -987,20 +1157,35 @@ function moveRule(id, direction) {
     if (next < 0 || next >= cfg.rules.length) return;
     [cfg.rules[idx], cfg.rules[next]] = [cfg.rules[next], cfg.rules[idx]];
     persist(ctx, cfg);
-    renderPane();
+    if (paneRef) {
+        const host = paneRef.querySelector('#sir2-rules');
+        const cards = new Map(Array.from(host?.querySelectorAll(':scope > .sir2-rule') || []).map((card) => [card.dataset.ruleId, card]));
+        if (host && cfg.rules.every((rule) => cards.has(rule.id))) {
+            cfg.rules.forEach((rule) => host.appendChild(cards.get(rule.id)));
+            refreshRuleIndices();
+        } else {
+            renderPane();
+        }
+    }
 }
 
 function toggleRule(id) {
     if (!id) return;
     if (expandedRuleIds.has(id)) expandedRuleIds.delete(id);
     else expandedRuleIds.add(id);
-    renderPane();
+    if (!replaceRuleCard(id)) renderPane();
 }
 
 function collapseAllRules() {
     if (!expandedRuleIds.size) return;
+    const ids = [...expandedRuleIds];
     expandedRuleIds.clear();
-    renderPane();
+    if (!paneRef) return;
+    let replacedAll = true;
+    for (const id of ids) {
+        if (!replaceRuleCard(id)) replacedAll = false;
+    }
+    if (!replacedAll) renderPane();
 }
 
 function switchPaneTab(tab) {
@@ -1016,6 +1201,7 @@ function switchPaneTab(tab) {
     paneRef.querySelectorAll('[data-sir-panel]').forEach((el) => {
         el.hidden = el.dataset.sirPanel !== activePaneTab;
     });
+    if (activePaneTab === 'test') refreshLogs();
 }
 
 function switchRuleSet(id) {
@@ -1168,7 +1354,7 @@ function toggleHostAutoClick() {
     st.zidongdianji = next;
     st.zidongdianji2 = next;
     try { ctx.saveSettingsDebounced?.(); } catch { /* ignore */ }
-    renderPane();
+    refreshHostStatusUi(ctx);
     try {
         globalThis.toastr?.success?.(next === 'true' ? '已开启宿主自动 LLM 生图与自动点击' : '已关闭宿主自动 LLM 生图与自动点击');
     } catch { /* ignore */ }
@@ -1247,7 +1433,8 @@ function switchToPane(link) {
         st.lastTab = NAV_TAB_ID;
         try { ctx?.saveSettingsDebounced?.(); } catch { /* ignore */ }
     }
-    renderPane();
+    if (paneRef && !paneRef.firstElementChild) renderPane();
+    else if (paneRef) refreshLogs();
 }
 
 function findParts() {
@@ -1322,8 +1509,13 @@ function bindPaneEvents(pane) {
         else if (target.dataset?.binding) {
             Promise.resolve(setBindingField(target)).catch((error) => console.warn('[st-image-router] 保存基底设置异常：', error));
         }
-        else if (target.dataset?.global) setGlobalField(target);
+        else if (target.dataset?.global) {
+            // Checkbox/range controls are already persisted on `input`; only
+            // select and radio need the `change` pass.
+            if (target.tagName === 'SELECT' || target.type === 'radio') setGlobalField(target);
+        }
         else if (target.dataset?.ruleField) {
+            if (target.tagName !== 'SELECT') return;
             setRuleField(target);
             const ctx = getCtx();
             const card = target.closest?.('.sir2-rule');
@@ -1416,7 +1608,12 @@ export function initRouterUI() {
         ctx.extensionSettings[SETTINGS_KEY] = normalizedCfg;
         try { ctx.saveSettingsDebounced?.(); } catch { /* ignore */ }
     }
-    observer = new MutationObserver(() => scheduleEnsure());
+    observer = new MutationObserver(() => {
+        // 绝大多数聊天流式更新发生在设置弹窗关闭时；没有弹窗就不必每帧尝试注入。
+        if (!document.getElementById('ch-settings-modal')) return;
+        if (paneRef?.isConnected && document.getElementById('sir-nav-link')) return;
+        scheduleEnsure();
+    });
     observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
     scheduleEnsure();
     document.addEventListener(ROUTE_EVENT, () => {

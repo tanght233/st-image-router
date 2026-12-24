@@ -788,6 +788,27 @@ test('syncRouteRegenButtons removes existing decision panels when showDecisionPa
     }
 });
 
+test('route DOM mutation filter ignores own UI and image preview changes but accepts new messages or image buttons', () => {
+    const { mutationsRequireRouteSync } = __engineTest__;
+    const chatTarget = { nodeType: 1, closest: () => null };
+    const ownTarget = { nodeType: 1, closest: (selector) => (String(selector).includes('sir-route-panel') ? {} : null) };
+    const makeEl = ({ matches = () => false, query = () => null } = {}) => ({ nodeType: 1, matches, querySelector: query });
+    const previewOverlay = makeEl();
+    const messageEl = makeEl({ matches: (selector) => String(selector).includes('.mes') });
+    const nativeButton = makeEl({ matches: (selector) => String(selector).includes('button.image-tag-button') });
+    const wrapperWithButton = makeEl({ query: (selector) => (String(selector).includes('button.image-tag-button') ? nativeButton : null) });
+    const record = (target, added = [], removed = []) => ({ type: 'childList', target, addedNodes: added, removedNodes: removed });
+
+    assert.equal(mutationsRequireRouteSync([record(chatTarget, [previewOverlay])]), false, 'image expand/collapse overlay does not trigger route sync');
+    assert.equal(mutationsRequireRouteSync([record(ownTarget, [nativeButton])]), false, 'mutation target inside our own UI is ignored');
+    assert.equal(mutationsRequireRouteSync([record(chatTarget, [makeEl({ matches: (selector) => String(selector).includes('sir-route-regen') })])]), false, 'our companion button insertion is ignored');
+    assert.equal(mutationsRequireRouteSync([record(chatTarget, [], [previewOverlay])]), false, 'removing a preview node is ignored');
+    assert.equal(mutationsRequireRouteSync([record(chatTarget, [messageEl])]), true, 'adding a new chat message triggers sync');
+    assert.equal(mutationsRequireRouteSync([record(chatTarget, [nativeButton])]), true, 'adding a native image button triggers sync');
+    assert.equal(mutationsRequireRouteSync([record(chatTarget, [wrapperWithButton])]), true, 'wrapper containing a native image button triggers sync');
+    assert.equal(mutationsRequireRouteSync([{ type: 'attributes', target: chatTarget, addedNodes: [], removedNodes: [] }]), false, 'attribute changes are not observed');
+});
+
 test('native click guard lets the first prepared-route click through once, then routes later clicks through the adapter', async () => {
     const ctx = makeCtx(makeCfg({ autoGenerate: false }));
     const rewritten = '<image><imgthink>\n画风判断: 写实摄影\n</imgthink>\nimage###rewritten manual prompt###\n</image>';

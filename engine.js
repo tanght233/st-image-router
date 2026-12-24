@@ -1194,6 +1194,7 @@ const ROUTE_REGEN_CLASS = 'sir-route-regen';
 const routeRegenBusy = new Set();
 const manualRouteControllers = new Map();
 let routeRegenSyncTimer = null;
+let routeRegenIdleHandle = null;
 let routeRegenObserver = null;
 
 function abortManualReroutesForMessage(messageId) {
@@ -1258,7 +1259,7 @@ function ensureRouteRegenStyles() {
             style = document.createElement('style');
             style.id = 'sir-route-regen-style';
         }
-        style.textContent = [
+        const cssText = [
             `button.${ROUTE_REGEN_CLASS}::after{content:attr(data-label);}`,
             '.sir-route-panel{margin:8px 0 0;padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:6px;background:rgba(128,128,128,.08);font-size:12px;line-height:1.6;display:flex;flex-direction:column;gap:6px;color:inherit}',
             '.sir-route-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}',
@@ -1268,6 +1269,7 @@ function ensureRouteRegenStyles() {
             '.sir-route-base-btn{font-size:12px;padding:2px 8px;border-radius:4px;cursor:pointer;border:1px solid rgba(128,128,128,.35);background:transparent;color:inherit}',
             '.sir-route-stale{color:#d97706}',
         ].join('\n');
+        if (style.textContent !== cssText) style.textContent = cssText;
         const parent = document.head || document.documentElement || document.body;
         if (!style.parentElement && parent && typeof parent.appendChild === 'function') parent.appendChild(style);
     } catch { /* ignore */ }
@@ -1637,13 +1639,21 @@ export function syncRouteRegenButtons(ctxOverride = null) {
                 }
                 btn._sirNativeBtn = nativeBtn;
                 if (btn.dataset.sirBusy !== '1') {
-                    btn.disabled = false;
-                    btn.dataset.label = spec.label;
-                    btn.dataset.sirBaseLabel = spec.label;
+                    if (btn.disabled) btn.disabled = false;
+                    if (btn.dataset.label !== spec.label) btn.dataset.label = spec.label;
+                    if (btn.dataset.sirBaseLabel !== spec.label) btn.dataset.sirBaseLabel = spec.label;
                 }
-                btn.dataset.sirMode = block.hasPlaceholder ? 'pending' : (spec.kind === 'rewrite' ? 'rewrite' : 'reuse');
-                btn.title = routeRegenTitle(block, spec.kind);
-                styleCompanionButton(nativeBtn, btn, spec.kind);
+                const mode = block.hasPlaceholder ? 'pending' : (spec.kind === 'rewrite' ? 'rewrite' : 'reuse');
+                if (btn.dataset.sirMode !== mode) btn.dataset.sirMode = mode;
+                const title = routeRegenTitle(block, spec.kind);
+                if (btn.title !== title) btn.title = title;
+                // getComputedStyle() forces a synchronous style/layout flush.
+                // Style once per native button instead of on every chat sync.
+                if (btn._sirStyledNative !== nativeBtn || btn._sirStyleKind !== spec.kind) {
+                    styleCompanionButton(nativeBtn, btn, spec.kind);
+                    btn._sirStyledNative = nativeBtn;
+                    btn._sirStyleKind = spec.kind;
+                }
                 ownByKind[spec.kind] = btn;
                 used.add(btn);
             }
@@ -1675,10 +1685,49 @@ export function syncRouteRegenButtons(ctxOverride = null) {
 function scheduleRouteRegenSync(delay = 140) {
     if (typeof document === 'undefined') return;
     if (routeRegenSyncTimer) clearTimeout(routeRegenSyncTimer);
+    if (routeRegenIdleHandle !== null && typeof globalThis.cancelIdleCallback === 'function') {
+        globalThis.cancelIdleCallback(routeRegenIdleHandle);
+        routeRegenIdleHandle = null;
+    }
     routeRegenSyncTimer = setTimeout(() => {
         routeRegenSyncTimer = null;
-        try { syncRouteRegenButtons(); } catch (error) { console.warn('[st-image-router] 同步路由生图按钮失败：', error); }
+        const run = () => {
+            routeRegenIdleHandle = null;
+            try { syncRouteRegenButtons(); } catch (error) { console.warn('[st-image-router] 同步路由生图按钮失败：', error); }
+        };
+        // Run during idle time when available so generation/progress DOM work
+        // and image open/close animations are not blocked by our sync pass.
+        if (typeof globalThis.requestIdleCallback === 'function') {
+            routeRegenIdleHandle = globalThis.requestIdleCallback(run, { timeout: 700 });
+        } else {
+            run();
+        }
     }, delay);
+}
+
+const ROUTE_OWN_UI_SELECTOR = 'button.sir-route-regen, .sir-route-panel, #sir-route-regen-style';
+const ROUTE_OBSERVER_RELEVANT_SELECTOR = '.mes, button.image-tag-button';
+
+function nodeMayAffectRouteUi(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.matches?.(ROUTE_OBSERVER_RELEVANT_SELECTOR)) return true;
+    return Boolean(node.querySelector?.(ROUTE_OBSERVER_RELEVANT_SELECTOR));
+}
+
+/** Ignore our own DOM writes and image preview / progress mutations that cannot add or remove image buttons. */
+function mutationsRequireRouteSync(mutations) {
+    for (const mutation of mutations) {
+        if (mutation.type !== 'childList') continue;
+        const targetEl = mutation.target?.nodeType === 1 ? mutation.target : mutation.target?.parentElement;
+        if (targetEl?.closest?.(ROUTE_OWN_UI_SELECTOR)) continue;
+        for (const node of mutation.addedNodes || []) {
+            if (nodeMayAffectRouteUi(node)) return true;
+        }
+        for (const node of mutation.removedNodes || []) {
+            if (nodeMayAffectRouteUi(node)) return true;
+        }
+    }
+    return false;
 }
 
 async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, options = {}) {
@@ -2096,7 +2145,9 @@ export function installPromptAdapterEngine(win = globalThis) {
         if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && !routeRegenObserver) {
             const observeRoot = document.getElementById('chat') || document.body;
             if (observeRoot) {
-                routeRegenObserver = new MutationObserver(() => scheduleRouteRegenSync(180));
+                routeRegenObserver = new MutationObserver((mutations) => {
+                    if (mutationsRequireRouteSync(mutations)) scheduleRouteRegenSync(280);
+                });
                 routeRegenObserver.observe(observeRoot, { childList: true, subtree: true });
             }
         }
@@ -2212,4 +2263,5 @@ export const __engineTest__ = {
     getFullLlmCacheSize,
     clearFullLlmCache,
     handleRouteRegenClick,
+    mutationsRequireRouteSync,
 };

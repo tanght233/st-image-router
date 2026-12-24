@@ -1523,7 +1523,6 @@
     flex-direction: column;
     gap: 12px;
     min-width: 0;
-    animation: sir2-tab-in 160ms ease;
 }
 
 #st-chatu8-tab-image-router .sir2-tab-panel[hidden] {

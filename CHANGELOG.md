@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.4.0 — 2026-12-24
+
+- **修复生图/图片展开收起时的卡顿与整机卡顿风险（后台同步）**：
+  - `syncRouteRegenButtons()` 的 `MutationObserver` 之前对聊天区任意 `childList` 变化都安排同步；图片展开/收起、预览浮层、生图进度更新都会触发整轮 `.mes` 扫描、`getComputedStyle()` 取色和伴随按钮重排，形成无效主线程负载。现新增 `mutationsRequireRouteSync()`：只响应新增/移除了 `.mes` 或 `button.image-tag-button` 的变化，忽略适配器自身按钮/决策面板/样式节点以及图片预览浮层。
+  - 路由按钮同步从固定 180ms 定时扫描改为防抖 280ms + 优先 `requestIdleCallback`（不支持时回退 `setTimeout`/直接执行），避免在图片解码、缩放动画或 LLM 流式输出时与主线程争抢。
+  - `styleCompanionButton()` 之前每轮同步都对每个原生按钮调用 `getComputedStyle()` 并重写全部内联样式（读-写交替触发强制回流）。现在通过 `_sirStyledNative` / `_sirStyleKind` 缓存，仅首次创建或宿主按钮被替换时取色定型；状态标签/标题/dataset 也改为值变化才写入；样式表文本仅在内容变化时更新。浏览器实测连续 20 次同步的 `getComputedStyle` 调用为 0。
+- **修复设置页点击控件闪烁与整页重绘（界面更新）**：
+  - 移除 `.sir2-tab-panel` 每次重建都会重播的淡入动画。
+  - `routingMode` / `fallbackRuleId` / `autoGenerate` / `showDecisionPanel` / 宿主自动开关 / 角色与会话基底改为原地增量更新（更新模式说明、Router 置灰与提示、兜底警告、自动生图状态胶囊、宿主状态条、基底状态文本），不再 `renderPane()` 重建整个设置面板。
+  - 规则卡片展开/收起只替换当前 `.sir2-rule`；新增/复制/删除/移动规则只操作 `#sir2-rules` 中的单个或少量卡片并刷新序号与计数；`toggle` 折叠分区、文本输入继续零重绘。复选框在 `input` 持久化后不再被 `change` 重复处理。
+  - 重新打开「imgthink 适配」标签时复用已渲染面板，仅在空面板时首次渲染；日志 DOM 仅在「测试与日志」分页激活时刷新；设置弹窗关闭时 UI MutationObserver 不再随聊天流式更新调度 `requestAnimationFrame` 注入检查。
+  - ComfyUI 档案下拉的模型标签通过 `profileOptionItems()` 缓存（按档案对象/工作流引用失效），同一轮渲染只解析一次工作流，展开规则或复制单条规则时不再重复解析所有档案。
+- 测试由 105 项增至 106 项（新增路由 DOM 变更过滤器测试）；Edge 无头浏览器真实交互/性能断言扩展到 47 项，覆盖「切模式/切开关不重建无关 DOM 节点」「折叠规则只替换自身卡片」「重复同步不再调用 getComputedStyle」。改动仅优化适配器自身的主线程开销，不改变生图/路由/提示词语义。
+
 ## 3.3.0 — 2026-12-24
 
 - **新增「决策面板」开关（`showDecisionPanel`，默认 `true`）**：位于设置页右上角，与「启用适配器」「自动生图」并排。开启时保持原有行为，在每张已处理图片下方显示单图决策面板（命中规则 / 阶段 / 原因 / 过期提示、「改用其他规则重画」下拉、「设为角色基底」按钮）；关闭后 `syncRouteRegenButtons()` 立即移除页面中已有的 `.sir-route-panel` 并跳过后续注入。单图决策数据仍写入消息 `extra.stImageRouter`，重新开启后会基于现有数据恢复面板；自动改写、生图路由以及图片旁的路由/重写快捷按钮不受影响。
