@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeAdapterSettings, parseImageBlocks } from '../adapter.js';
+import { normalizeAdapterSettings, parseImageBlocks, saveBlockDecision } from '../adapter.js';
+import { makeManualDecision } from '../router.js';
 import { ROUTED_PROMPT_INFO_MAP_KEY } from '../interceptor.js';
 import {
     resolveRouteForBlock,
@@ -378,6 +379,103 @@ test('manual reroute aborts when the swipe or content changes while Rewriter is 
         assert.equal(clicked, 0, 'stale result never triggers native generation');
         assert.equal(saveCount, 0);
         assert.equal(message.extra?.stImageRouter?.blocks?.['0:1'], undefined);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.SillyTavern = originalST;
+    }
+});
+
+test('routing to Anima rewrites an old Qwen natural-language prompt instead of reusing it', async () => {
+    const cfg = makeCfg({ routingMode: 'rule' });
+    const oldPrompt = 'A serene anime girl in a white dress stands under moonlight, soft cel shading and gentle rim light.';
+    const raw = `<image><imgthink>\n画风判断: 日系赛璐璐\n</imgthink>\nimage###${oldPrompt}###\n</image>`;
+    const message = { mes: raw, swipes: [raw], swipe_id: 0, extra: {} };
+    const ctx = makeCtx(cfg, { chat: [message] });
+    const block = parseImageBlocks(message.mes)[0];
+    const qwenRule = cfg.rules.find((rule) => rule.id === 'qwen');
+    // The block's current prompt was rewritten for Qwen earlier. Its text is
+    // valid English, so a generic format check would wrongly treat it as
+    // reusable after the user enables and routes to Anima.
+    saveBlockDecision(message, {
+        swipeId: 0,
+        blockIndex: 0,
+        imgthink: block.imgthink,
+        prompt: oldPrompt,
+        decision: makeManualDecision(qwenRule, { ruleSetId: cfg.activeRuleSetId }),
+        model: 'qwen-fixture.safetensors',
+    });
+    let clicked = 0;
+    const nativeBtn = { isConnected: true, disabled: true, dataset: {}, click: () => { clicked += 1; } };
+    const originalFetch = globalThis.fetch;
+    const originalST = globalThis.SillyTavern;
+    const tagPrompt = 'masterpiece, best quality, 1girl, solo, white dress, moonlight, cel shading, soft lighting';
+    const fetchImpl = makeFetch(() => tagPrompt);
+    globalThis.fetch = fetchImpl;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        await __engineTest__.handleRouteRegenClick(0, 0, nativeBtn, null, {});
+        assert.equal(fetchImpl.calls.length, 1, 'old Qwen prompt must not be reused for Anima');
+        assert.equal(fetchImpl.calls[0].body.messages[0].content, 'rewrite anima');
+        assert.equal(parseImageBlocks(message.mes)[0].originalPrompt, tagPrompt);
+        assert.equal(clicked, 1);
+        assert.equal(__engineTest__.getPendingRoutes().at(-1).ruleId, 'anima');
+        const record = message.extra.stImageRouter.blocks['0:0'];
+        assert.equal(record.ruleId, 'anima');
+        assert.equal(typeof record.rulePromptHash, 'string');
+        assert.equal(record.rulePromptHash.length > 0, true);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.SillyTavern = originalST;
+    }
+});
+
+test('same-rule prompt is reused, but editing that rule promptRule invalidates the reuse', async () => {
+    const cfg = makeCfg({ routingMode: 'rule' });
+    const tagPrompt = 'masterpiece, best quality, 1girl, solo, white dress, moonlight, cel shading, soft lighting';
+    const raw = `<image><imgthink>\n画风判断: 日系赛璐璐\n</imgthink>\nimage###${tagPrompt}###\n</image>`;
+    const message = { mes: raw, swipes: [raw], swipe_id: 0, extra: {} };
+    const ctx = makeCtx(cfg, { chat: [message] });
+    const block = parseImageBlocks(message.mes)[0];
+    const animaRule = cfg.rules.find((rule) => rule.id === 'anima');
+    saveBlockDecision(message, {
+        swipeId: 0,
+        blockIndex: 0,
+        imgthink: block.imgthink,
+        prompt: tagPrompt,
+        decision: makeManualDecision(animaRule, { ruleSetId: cfg.activeRuleSetId }),
+        model: 'anima-fixture-base.safetensors',
+    });
+    let clicked = 0;
+    const nativeBtn = { isConnected: true, disabled: true, dataset: {}, click: () => { clicked += 1; } };
+    const originalFetch = globalThis.fetch;
+    const originalST = globalThis.SillyTavern;
+    const regenerated = ['1girl, solo, white dress, moonlight, cel shading', '1girl, solo, pink hair, night sky, tag prompt v2'];
+    const fetchImpl = makeFetch((body, index) => regenerated[index]);
+    globalThis.fetch = fetchImpl;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        await __engineTest__.handleRouteRegenClick(0, 0, nativeBtn, null, {});
+        assert.equal(fetchImpl.calls.length, 0, 'same rule + same promptRule reuses the stored tag prompt');
+        assert.equal(parseImageBlocks(message.mes)[0].originalPrompt, tagPrompt);
+        assert.equal(clicked, 1);
+        assert.equal(__engineTest__.getPendingRoutes().at(-1).ruleId, 'anima');
+
+        // Records written before rulePromptHash existed cannot prove which
+        // promptRule text produced the stored prompt -> rewrite once.
+        delete message.extra.stImageRouter.blocks['0:0'].rulePromptHash;
+        await __engineTest__.handleRouteRegenClick(0, 0, nativeBtn, null, {});
+        assert.equal(fetchImpl.calls.length, 1, 'legacy decision record without rulePromptHash must be rewritten');
+        assert.equal(parseImageBlocks(message.mes)[0].originalPrompt, regenerated[0]);
+        assert.equal(typeof message.extra.stImageRouter.blocks['0:0'].rulePromptHash, 'string');
+
+        // Editing the rule's promptRule text must also invalidate reuse.
+        ctx.extensionSettings['st-image-router'].rules.find((rule) => rule.id === 'anima').promptRule = 'rewrite anima v2';
+        await __engineTest__.handleRouteRegenClick(0, 0, nativeBtn, null, {});
+        assert.equal(fetchImpl.calls.length, 2, 'editing the rule promptRule must force a fresh rewrite');
+        assert.equal(fetchImpl.calls[1].body.messages[0].content, 'rewrite anima v2');
+        assert.equal(parseImageBlocks(message.mes)[0].originalPrompt, regenerated[1]);
+        assert.equal(clicked, 3);
+        assert.equal(__engineTest__.getPendingRoutes().at(-1).ruleId, 'anima');
     } finally {
         globalThis.fetch = originalFetch;
         globalThis.SillyTavern = originalST;

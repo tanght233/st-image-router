@@ -28,6 +28,12 @@ export const MAX_PROCESSED_LOGS = 80;
 export const RULE_SET_EXPORT_FORMAT = 'st-image-router-ruleset';
 export const SETTINGS_VERSION = 3;
 const FIXED_PROMPT_DEFAULTS_VERSION = 1;
+const ANIMA_TAG_PROMPT_MIGRATION_VERSION = 1;
+// Precise marker of the legacy "hybrid" Anima promptRule (dynamic tag prefix
+// + 2–3 natural-language sentences). Only a rule whose promptRule still
+// contains it is migrated once to the built-in tag-only default; any other
+// custom text, and later user re-edits, are left untouched.
+const LEGACY_ANIMA_HYBRID_PROMPT_MARKER = 'Anima Base 的混合式生图提示词转写器';
 // One-time migration defaults for the bundled default rule set. Once the
 // marker is persisted, clearing a field in the UI stays cleared.
 const FIXED_PROMPT_RULE_DEFAULTS = Object.freeze({
@@ -390,6 +396,7 @@ export function createDefaultAdapterSettings() {
     return {
         version: SETTINGS_VERSION,
         fixedPromptDefaultsVersion: FIXED_PROMPT_DEFAULTS_VERSION,
+        animaTagPromptMigrationVersion: ANIMA_TAG_PROMPT_MIGRATION_VERSION,
         enabled: false,
         autoGenerate: true,
         showDecisionPanel: true,
@@ -466,9 +473,20 @@ export function normalizeAdapterSettings(raw) {
             }
         }
     }
+    const applyAnimaTagPromptMigration = (Number(input.animaTagPromptMigrationVersion) || 0) < ANIMA_TAG_PROMPT_MIGRATION_VERSION;
+    if (applyAnimaTagPromptMigration) {
+        for (const set of ruleSets) {
+            for (const rule of set.rules || []) {
+                if (String(rule.promptRule || '').includes(LEGACY_ANIMA_HYBRID_PROMPT_MARKER)) {
+                    rule.promptRule = ANIMA_PROMPT_RULE_DEFAULT;
+                }
+            }
+        }
+    }
     return {
         version: SETTINGS_VERSION,
         fixedPromptDefaultsVersion: FIXED_PROMPT_DEFAULTS_VERSION,
+        animaTagPromptMigrationVersion: ANIMA_TAG_PROMPT_MIGRATION_VERSION,
         enabled: input.enabled === true || input.enabled === 'true',
         autoGenerate: input.autoGenerate !== false && input.autoGenerate !== 'false',
         showDecisionPanel: input.showDecisionPanel !== false && input.showDecisionPanel !== 'false',
@@ -976,6 +994,10 @@ export function buildDecisionRecord(decision, { imgthink = '', prompt = '', mode
         evidence: Array.isArray(decision?.evidence) ? decision.evidence.slice(0, 12).map((item) => ({ ...item })) : [],
         imgthinkHash: hashText(imgthink),
         promptHash: hashText(prompt),
+        // Fingerprint of the promptRule text that produced `prompt`. Without
+        // it an old prompt would still look reusable after the rule text was
+        // edited (e.g. Anima switched from natural-language to tag prompts).
+        rulePromptHash: hashText(String(decision?.rule?.promptRule ?? '')),
         model: String(model ?? ''),
         router: {
             attempted: Boolean(router.attempted),
@@ -1008,6 +1030,37 @@ export function getBlockDecision(message, { swipeId = 0, blockIndex = 0, imgthin
     if (imgthink !== null && record.imgthinkHash !== hashText(imgthink)) staleReasons.push('imgthink');
     if (prompt !== null && record.promptHash !== hashText(prompt)) staleReasons.push('prompt');
     return { record, stale: staleReasons.length > 0, staleReasons };
+}
+
+/**
+ * Whether the prompt already stored in a processed block may be reused for
+ * `rule` without calling the Rewriter again.
+ *
+ * Generic text validation is not enough: an English natural-language Qwen
+ * prompt is valid text but is NOT a valid Anima tag prompt. Reuse therefore
+ * also requires a fresh decision record produced by the same rule and the
+ * same promptRule text. Records written before rulePromptHash existed are
+ * treated as stale so the prompt is rewritten once with the current rule.
+ */
+export function checkReusablePrompt(message, { swipeId = 0, blockIndex = 0, imgthink = '', prompt = '', rule = null } = {}) {
+    const info = getBlockDecision(message, { swipeId, blockIndex, imgthink, prompt });
+    if (!info) return { ok: false, error: '该图没有决策记录，无法确认旧提示词适用的规则' };
+    if (info.stale) {
+        const reason = info.staleReasons.length ? `（${info.staleReasons.join('、')}）` : '';
+        return { ok: false, error: `该图决策已过期${reason}，旧提示词不再适用` };
+    }
+    if (rule) {
+        const record = info.record;
+        if (String(record.ruleId || '') !== String(rule.id || '')) {
+            const from = record.ruleName || record.ruleId || '未知规则';
+            return { ok: false, error: `已存提示词来自规则「${from}」，不适用于「${rule.name || rule.id}」` };
+        }
+        const expected = hashText(String(rule.promptRule || ''));
+        if (!record.rulePromptHash || record.rulePromptHash !== expected) {
+            return { ok: false, error: '该规则的提示词文本已修改，旧提示词不再适用' };
+        }
+    }
+    return validateGeneratedPrompt(prompt, rule);
 }
 
 /* ------------------------------------------------------------------ */

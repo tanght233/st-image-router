@@ -22,6 +22,7 @@ import {
     buildLlmMessages,
     cleanLlmOutput,
     validateGeneratedPrompt,
+    checkReusablePrompt,
     replaceBlockPrompt,
     extractOpenAiContent,
     makeCacheKey,
@@ -1858,7 +1859,13 @@ async function handleRouteRegenClick(messageId, blockIndex, nativeBtn, ownBtn, o
             ? { ok: false, error: '全流程 LLM 已生成新提示词' }
             : (forceRewrite
                 ? { ok: false, error: targetRuleId ? '指定规则重画：要求重新调用 LLM 生成提示词' : '重新改写：要求重新调用 LLM 生成提示词' }
-                : validateGeneratedPrompt(prompt, rule));
+                : checkReusablePrompt(message, {
+                    swipeId: initialSwipeId,
+                    blockIndex: block.index,
+                    imgthink: block.imgthink,
+                    prompt,
+                    rule,
+                }));
         if (!validation.ok) {
             reused = false;
             if (ownBtn) ownBtn.disabled = true;

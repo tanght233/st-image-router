@@ -23,6 +23,7 @@ import {
     writeChatBinding,
     resolveEffectiveBase,
     SETTINGS_VERSION,
+    ANIMA_PROMPT_RULE_DEFAULT,
 } from '../adapter.js';
 import {
     evaluateCondition,
@@ -731,4 +732,29 @@ test('default rule fixed prompts migrate once, survive old empty fields, and sta
     assert.equal(clearedAnima.fixedPositiveEnd, '');
     assert.equal(clearedAnima.fixedNegative, '');
     assert.equal(clearedAnima.useHostNegative, false);
+});
+
+test('legacy hybrid Anima promptRule migrates once to the tag-only default and respects later edits', () => {
+    const legacyHybrid = '你是 Anima Base 的混合式生图提示词转写器。将 `<imgthink>` 转换为「动态前置标签 + 后置自然语言短句」的单行英文提示词。\n\n规则：1. 固定采用两段式混合结构。';
+    const raw = {
+        version: 3,
+        routingMode: 'rule',
+        ruleSets: [{ id: 'set-default', name: 'New', rules: [
+            { id: 'sir-rule-anime-anima', name: 'Anima', enabled: true, targetProfile: '20_Anima_基础_turbo8步', promptRule: legacyHybrid },
+        ] }],
+    };
+    const migrated = normalizeAdapterSettings(raw);
+    assert.equal(migrated.animaTagPromptMigrationVersion, 1);
+    const anima = migrated.rules.find((rule) => rule.id === 'sir-rule-anime-anima');
+    assert.equal(anima.promptRule, ANIMA_PROMPT_RULE_DEFAULT);
+    assert.match(anima.promptRule, /标签型提示词/);
+    assert.equal(anima.enabled, true, 'migration must not touch the enable state');
+    assert.equal(raw.ruleSets[0].rules[0].promptRule, legacyHybrid, 'normalization works on a copy');
+
+    // Once the migration marker is persisted, a later user edit (even re-pasting
+    // the old hybrid text) is never overwritten again.
+    const pastedAgain = JSON.parse(JSON.stringify(migrated));
+    pastedAgain.ruleSets[0].rules[0].promptRule = legacyHybrid;
+    const afterMarker = normalizeAdapterSettings(pastedAgain);
+    assert.equal(afterMarker.rules.find((rule) => rule.id === 'sir-rule-anime-anima').promptRule, legacyHybrid);
 });

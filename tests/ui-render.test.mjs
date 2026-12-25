@@ -491,3 +491,52 @@ test('showDecisionPanel defaults on and persists off / on through the global swi
         else globalThis.SillyTavern = previousST;
     }
 });
+
+test('enabling a rule refreshes stale 已停用 labels in fallback/base selects and base status in place', () => {
+    const ctx = makeCtx();
+    const previousST = globalThis.SillyTavern;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        const raw = ctx.extensionSettings['st-image-router'];
+        raw.rules.find((rule) => rule.id === 'anima').enabled = false;
+        raw.fallbackRuleId = 'anima';
+        raw.defaultRuleId = 'anima';
+        ctx.extensionSettings['st-image-router'] = normalizeAdapterSettings(raw);
+        ctx.chatMetadata['st-image-router'] = { baseMode: 'rule', baseRuleId: 'anima' };
+
+        const stale = __test__.buildPaneHtml(ctx);
+        assert.match(stale, /Anima 动漫（已停用） → anima/);
+        assert.match(stale, /基底失效：当前会话绑定的规则「Anima 动漫」已停用/);
+
+        const els = {
+            'select[data-global="fallbackRuleId"]': { innerHTML: '' },
+            'select[data-binding="character-base"]': { innerHTML: '' },
+            'select[data-binding="chat-base"]': { innerHTML: '' },
+            '#sir2-base-status': { textContent: '' },
+        };
+        const pane = { querySelector(selector) { return els[selector] || null; } };
+        __test__.setPaneRefForTest(pane);
+        __test__.setRuleField({
+            dataset: { ruleField: 'enabled' },
+            type: 'checkbox',
+            checked: true,
+            value: '',
+            closest(selector) {
+                return selector === '.sir2-rule' ? { dataset: { ruleId: 'anima' } } : null;
+            },
+        });
+
+        const saved = ctx.extensionSettings['st-image-router'];
+        assert.equal(saved.rules.find((rule) => rule.id === 'anima').enabled, true);
+        const fallbackHtml = els['select[data-global="fallbackRuleId"]'].innerHTML;
+        assert.match(fallbackHtml, /<option value="anima" selected>Anima 动漫 → anima<\/option>/);
+        assert.equal(fallbackHtml.includes('Anima 动漫（已停用）'), false);
+        assert.equal(els['select[data-binding="character-base"]'].innerHTML.includes('（已停用）'), false);
+        assert.match(els['select[data-binding="chat-base"]'].innerHTML, /<option value="rule:anima" selected>本会话固定：Anima 动漫 → anima<\/option>/);
+        assert.match(els['#sir2-base-status'].textContent, /当前生效基底：「Anima 动漫」→ anima/);
+    } finally {
+        __test__.setPaneRefForTest(null);
+        if (previousST === undefined) delete globalThis.SillyTavern;
+        else globalThis.SillyTavern = previousST;
+    }
+});

@@ -879,6 +879,30 @@ function refreshRoutingModeUi(ctx, cfg) {
     if (base) base.textContent = baseStatus(ctx, cfg).text;
 }
 
+/**
+ * Rule enable/disable, rename, target profile and promptRule edits change the
+ * labels/validity shown by the "最终兜底规则" and base selects. Those selects
+ * are rendered once by renderPane(); without this targeted refresh they keep
+ * stale text such as "Anima（已停用）" after the rule was already enabled.
+ * Rebuild only the affected option lists so other inputs keep focus/state.
+ */
+function refreshRuleDependentUi(cfg, pane = paneRef) {
+    if (!pane) return;
+    const ctx = getCtx();
+    const fallbackSelect = pane.querySelector('select[data-global="fallbackRuleId"]');
+    if (fallbackSelect) fallbackSelect.innerHTML = fallbackRuleOptions(cfg);
+    const character = currentCharacter(ctx);
+    const characterSelect = pane.querySelector('select[data-binding="character-base"]');
+    if (characterSelect && character) {
+        characterSelect.innerHTML = characterBaseOptions(cfg, readCharacterBinding(character).baseRuleId);
+    }
+    const chatSelect = pane.querySelector('select[data-binding="chat-base"]');
+    if (chatSelect) chatSelect.innerHTML = chatBaseOptions(cfg, readChatBinding(ctx));
+    const base = pane.querySelector('#sir2-base-status');
+    if (base) base.textContent = baseStatus(ctx, cfg).text;
+    if (pane === paneRef) refreshFallbackWarningUi(cfg);
+}
+
 function setGlobalField(target) {
     const ctx = getCtx();
     if (!ctx) return;
@@ -990,7 +1014,10 @@ function setRuleField(target) {
     } else if (key.startsWith('baseReject.when.')) {
         setGuardField(rule, 'baseReject', key.slice('baseReject.when.'.length), target.value);
     }
-    persist(ctx, cfg);
+    const saved = persist(ctx, cfg);
+    if (['enabled', 'name', 'targetProfile', 'promptRule', 'capabilityCard'].includes(key)) {
+        refreshRuleDependentUi(saved);
+    }
 }
 
 async function setBindingField(target) {
@@ -1064,7 +1091,7 @@ function addRule() {
     }, cfg.rules.length);
     cfg.rules.push(newRule);
     expandedRuleIds.add(newRule.id);
-    persist(ctx, cfg);
+    const saved = persist(ctx, cfg);
     const host = paneRef?.querySelector('#sir2-rules');
     if (host) {
         host.querySelector('.sir2-empty')?.remove();
@@ -1073,6 +1100,7 @@ function addRule() {
     } else {
         renderPane();
     }
+    refreshRuleDependentUi(saved);
 }
 
 function makeUniqueRuleCopyName(rules, rawName) {
@@ -1109,7 +1137,8 @@ function duplicateRule(id) {
     }
     cfg.rules.splice(idx + 1, 0, copy);
     expandedRuleIds.add(copy.id);
-    persist(ctx, cfg);
+    const saved = persist(ctx, cfg);
+    refreshRuleDependentUi(saved);
     if (paneRef) {
         const sourceCard = getRuleCard(id);
         if (sourceCard) {
@@ -1131,7 +1160,8 @@ function deleteRule(id) {
     if (idx >= 0) cfg.rules.splice(idx, 1);
     expandedRuleIds.delete(id);
     forgetRuleUiState(id);
-    persist(ctx, cfg);
+    const saved = persist(ctx, cfg);
+    refreshRuleDependentUi(saved);
     if (paneRef) {
         const card = getRuleCard(id);
         if (card) card.remove();
@@ -1156,7 +1186,8 @@ function moveRule(id, direction) {
     const next = idx + direction;
     if (next < 0 || next >= cfg.rules.length) return;
     [cfg.rules[idx], cfg.rules[next]] = [cfg.rules[next], cfg.rules[idx]];
-    persist(ctx, cfg);
+    const saved = persist(ctx, cfg);
+    refreshRuleDependentUi(saved);
     if (paneRef) {
         const host = paneRef.querySelector('#sir2-rules');
         const cards = new Map(Array.from(host?.querySelectorAll(':scope > .sir2-rule') || []).map((card) => [card.dataset.ruleId, card]));
@@ -1639,6 +1670,8 @@ export const __test__ = {
     setRuleField,
     setBindingField,
     toggleHostAutoClick,
+    refreshRuleDependentUi,
+    setPaneRefForTest(pane) { paneRef = pane; },
     NAV_TAB_ID,
     PANE_ID,
 };
