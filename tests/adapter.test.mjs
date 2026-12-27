@@ -27,6 +27,10 @@ import {
     cleanLlmOutput,
     validateGeneratedPrompt,
     ruleRequiresEnglishOnly,
+    normalizeOutputLanguage,
+    inferOutputLanguageFromPromptRule,
+    getRuleOutputLanguage,
+    ruleAllowsOriginalText,
     extractOpenAiContent,
     makeCacheKey,
     appendAdapterLog,
@@ -50,6 +54,21 @@ const RULE_ANIME = normalizeRule({
     targetProfile: '20_Anima_基础_turbo8步',
     promptRule: 'write anima tags',
 });
+const ZH_PROMPT_RULE = [
+    '你是 Qwen-Image-2.1 的中文自然语言生图提示词转写器。根据 `<imgthink>`，用 2–3 句流畅、直白的中文自然陈述句描述画面。',
+    '',
+    '规则：',
+    '1. 格式与长度：只输出一段单行纯中文（欧美/国际 IP 专有名词除外），严格控制在 80–120 个汉字；严禁换行、解释、Markdown、引号、权重括号、英文画风/摄影词（如 cinematic/medium shot）、负面词或 [route:...] 标签。',
+    '2. 角色与服饰规则：中文影视/国风/华人演员保留中文名，欧美/国际 IP 保留英文名（如 Spider-Man）。',
+].join('\n');
+const EN_PROMPT_RULE = [
+    '你是 Qwen-Image-2.1 的英文自然语言生图提示词转写器。根据 `<imgthink>`，用 2–3 句流畅、直白的英文自然陈述句描述画面。',
+    '',
+    '规则：',
+    '1. 只输出一段单行英文，严格控制在 40–75 个英文单词；严禁换行、解释、Markdown、引号、中文字符、负面词或 [route:...] 标签。',
+    '2. 知名 IP 角色/真人演员保留最常用英文名；中文影视演员若无通用英文名可保留拼音。',
+].join('\n');
+const POSTER_PROMPT_RULE = 'Qwen-Image-2.1 的英文自然语言生图提示词转写器。除需要渲染在画面上的原文文字外，其余描述一律使用英文；若包含海报设计或「画面文字」字段，按原文准确保留画面文字。';
 
 test('default settings and normalization keep human-editable rules/options', () => {
     const d = createDefaultAdapterSettings();
@@ -318,31 +337,99 @@ test('cleanLlmOutput and validateGeneratedPrompt enforce a plain single prompt',
     assert.equal(validateGeneratedPrompt('x'.repeat(6001)).ok, false);
 });
 
-test('English rules reject Chinese tag output; Qwen poster text exception still passes', () => {
-    const animaRule = {
-        promptRule: '你是 Anima 动漫插画模型的生图提示词编译器。只输出一行英文逗号分隔的简洁标签/短语（Danbooru 风格 tag prompt）。',
-    };
-    const kreaRule = {
-        promptRule: '写实模型的英文自然语言生图提示词转写器。只输出一段英文自然语言画面描述。',
-    };
-    const qwenRule = {
-        promptRule: 'Qwen-Image-2.1 的英文自然语言生图提示词转写器。除需要渲染在画面上的原文文字外，其余描述一律使用英文；若包含海报设计或「画面文字」字段，按原文准确保留画面文字。',
-    };
-    assert.equal(ruleRequiresEnglishOnly(animaRule), true);
-    assert.equal(ruleRequiresEnglishOnly(kreaRule), true);
-    assert.equal(ruleRequiresEnglishOnly(qwenRule), false);
-    assert.equal(ruleRequiresEnglishOnly({ promptRule: '输出中文标签' }), false);
+test('legacy language inference ignores negated/domain mentions; runtime policy is explicit', () => {
+    const infer = inferOutputLanguageFromPromptRule;
+    assert.deepEqual(infer(ZH_PROMPT_RULE), { outputLanguage: 'zh', allowOriginalText: false });
+    assert.deepEqual(infer(EN_PROMPT_RULE), { outputLanguage: 'en', allowOriginalText: false });
+    assert.deepEqual(infer(POSTER_PROMPT_RULE), { outputLanguage: 'en', allowOriginalText: true });
+    assert.deepEqual(infer('你是 Anima 动漫插画模型的生图提示词编译器。只输出一行英文逗号分隔的简洁标签/短语（Danbooru 风格 tag prompt）。'), { outputLanguage: 'en', allowOriginalText: false });
+    assert.deepEqual(infer('写实模型的英文自然语言生图提示词转写器。只输出一段英文自然语言画面描述。'), { outputLanguage: 'en', allowOriginalText: false });
+    assert.deepEqual(infer('输出中文标签'), { outputLanguage: 'zh', allowOriginalText: false });
+    assert.deepEqual(infer('不要输出中文。只输出英文提示词。'), { outputLanguage: 'en', allowOriginalText: false });
+    assert.deepEqual(infer('严格按画面描述，不限制语言。'), { outputLanguage: 'auto', allowOriginalText: false });
+    assert.deepEqual(infer(''), { outputLanguage: 'auto', allowOriginalText: false });
+    assert.equal(normalizeOutputLanguage('zh'), 'zh');
+    assert.equal(normalizeOutputLanguage('EN'), 'en');
+    assert.equal(normalizeOutputLanguage('something', 'en'), 'en');
+    assert.equal(normalizeOutputLanguage('something'), 'auto');
+});
 
-    const chineseTags = '杰作，最佳质量，动漫风格，赛璐璐上色，干净线稿，1girl，单人，黑色头发，蓝色眼睛';
-    const rejected = validateGeneratedPrompt(chineseTags, animaRule);
+test('language policy migration fills explicit fields once and respects later edits', () => {
+    const migrated = normalizeAdapterSettings({
+        enabled: true,
+        rules: [
+            { id: 'zh', name: 'QWEN IMG 2.1中文', targetProfile: 'qwen', promptRule: ZH_PROMPT_RULE },
+            { id: 'en', name: 'QWEN IMG 2.1英文', targetProfile: 'qwen', promptRule: EN_PROMPT_RULE },
+            { id: 'poster', name: '海报英文', targetProfile: 'qwen', promptRule: POSTER_PROMPT_RULE },
+            { id: 'explicit-auto', name: '显式自动', targetProfile: 'qwen', promptRule: ZH_PROMPT_RULE, outputLanguage: 'auto' },
+        ],
+    });
+    assert.equal(migrated.ruleLanguagePolicyVersion, 1);
+    const byId = (id, cfg = migrated) => cfg.rules.find((rule) => rule.id === id);
+    assert.equal(getRuleOutputLanguage(byId('zh')), 'zh');
+    assert.equal(getRuleOutputLanguage(byId('en')), 'en');
+    assert.equal(getRuleOutputLanguage(byId('poster')), 'en');
+    assert.equal(ruleAllowsOriginalText(byId('poster')), true);
+    assert.equal(getRuleOutputLanguage(byId('explicit-auto')), 'auto', 'explicit values are never overwritten by migration');
+    assert.equal(ruleRequiresEnglishOnly(byId('zh')), false);
+    assert.equal(ruleRequiresEnglishOnly(byId('en')), true);
+    assert.equal(ruleRequiresEnglishOnly(byId('poster')), false, 'poster original-text exception is not English-only');
+
+    // Once migrated, changing a rule to auto must survive reload.
+    const edited = normalizeAdapterSettings({
+        ...migrated,
+        ruleSets: migrated.ruleSets.map((set) => (
+            set.id === migrated.activeRuleSetId
+                ? { ...set, rules: set.rules.map((rule) => (rule.id === 'zh' ? { ...rule, outputLanguage: 'auto', allowOriginalText: true } : rule)) }
+                : set
+        )),
+    });
+    assert.equal(getRuleOutputLanguage(byId('zh', edited)), 'auto');
+    assert.equal(ruleAllowsOriginalText(byId('zh', edited)), true);
+
+    // A migrated config with a missing field must not fall back to guessing.
+    const alreadyMigrated = normalizeAdapterSettings({
+        version: 3,
+        ruleLanguagePolicyVersion: 1,
+        rules: [{ id: 'x', targetProfile: 'qwen', promptRule: ZH_PROMPT_RULE }],
+    });
+    assert.equal(getRuleOutputLanguage(alreadyMigrated.rules[0]), 'auto');
+});
+
+test('explicit output language policies validate zh, en and original-text exceptions symmetrically', () => {
+    const zhRule = normalizeRule({ id: 'zh', name: 'QWEN IMG 2.1中文', targetProfile: 'qwen', promptRule: ZH_PROMPT_RULE, outputLanguage: 'zh' });
+    const enRule = normalizeRule({ id: 'en', name: 'QWEN IMG 2.1英文', targetProfile: 'qwen', promptRule: EN_PROMPT_RULE, outputLanguage: 'en' });
+    const autoRule = normalizeRule({ id: 'auto', name: '自动', targetProfile: 'qwen', promptRule: ZH_PROMPT_RULE, outputLanguage: 'auto' });
+    const zhText = '写实摄影风格，中景，冷灰蓝色雨夜光线，一位年轻女子穿着浅紫色衣物站在泥泞山路上，黑发被雨打湿贴在脸颊。';
+    const zhWithNames = '写实摄影风格，中景，EVA的明日香与Spider-Man站在雨夜泥泞山道上，冷灰蓝色光线，湿发贴在脸颊。';
+    const enText = 'Cinematic realistic photography, medium shot, cold rainy night lighting, a young woman standing on a muddy mountain path.';
+
+    assert.equal(validateGeneratedPrompt(zhText, zhRule).ok, true);
+    assert.equal(validateGeneratedPrompt(zhWithNames, zhRule).ok, true, 'Chinese text may keep short IP proper nouns');
+    let rejected = validateGeneratedPrompt(enText, zhRule);
     assert.equal(rejected.ok, false);
-    assert.match(rejected.error, /英文|CJK/);
-    assert.equal(validateGeneratedPrompt(chineseTags, kreaRule).ok, false);
-    assert.equal(validateGeneratedPrompt('masterpiece, best quality, anime style, cel shading, 1girl, solo, blue eyes', animaRule).ok, true);
-    // Qwen may carry the text that must be rendered on a poster; English rules do not get this exemption.
+    assert.match(rejected.error, /要求输出中文提示词/);
+    const mixed = 'Cinematic realistic photo of 一个女孩在雨中奔跑，cold blue light on muddy mountain path.';
+    assert.equal(validateGeneratedPrompt(mixed, zhRule).ok, false, 'English-dominant mixed output is rejected for zh');
+
+    assert.equal(validateGeneratedPrompt(enText, autoRule).ok, true);
+    assert.equal(validateGeneratedPrompt(zhText, autoRule).ok, true, 'auto accepts both languages');
+    assert.equal(validateGeneratedPrompt(enText, enRule).ok, true);
+    rejected = validateGeneratedPrompt(zhText, enRule);
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /CJK/);
+    assert.equal(validateGeneratedPrompt('12345, 67890, 123456789, 0000', enRule).ok, false);
+
+    const posterRule = normalizeRule({ id: 'poster', name: '海报英文', targetProfile: 'qwen', promptRule: POSTER_PROMPT_RULE, outputLanguage: 'en', allowOriginalText: true });
     const posterPrompt = 'A minimal exhibition poster displaying the text 新品发布会 in bold red typography.';
-    assert.equal(validateGeneratedPrompt(posterPrompt, qwenRule).ok, true);
-    assert.equal(validateGeneratedPrompt(posterPrompt, kreaRule).ok, false);
+    assert.equal(validateGeneratedPrompt(posterPrompt, posterRule).ok, true);
+    const posterNoException = normalizeRule({ ...posterRule, id: 'poster-no-exception', allowOriginalText: false });
+    assert.equal(validateGeneratedPrompt(posterPrompt, posterNoException).ok, false);
+    const chineseDominant = '一张极简展览海报，画面中央用粗体红字写着新品发布会，背景为米白色，整体排版克制而现代。';
+    rejected = validateGeneratedPrompt(chineseDominant, posterRule);
+    assert.equal(rejected.ok, false, 'original-text exception must not let an all-Chinese prompt pass');
+    assert.match(rejected.error, /英文提示词|CJK/);
+    assert.equal(validateGeneratedPrompt('A clean English-only poster with bold red typography and white background, exhibition layout.', posterRule).ok, true);
 });
 
 test('replaceBlockPrompt updates only the chosen block final prompt after </imgthink>', () => {
@@ -381,8 +468,14 @@ test('OpenAI content extraction and cache keys behave correctly', () => {
     const k1 = makeCacheKey({ chatId: 'c', messageId: 1, blockIndex: 0, rule: RULE_REAL, imgthink: 'x' });
     const k2 = makeCacheKey({ chatId: 'c', messageId: 1, blockIndex: 0, rule: RULE_REAL, imgthink: 'x' });
     const k3 = makeCacheKey({ chatId: 'c', messageId: 1, blockIndex: 0, rule: { ...RULE_REAL, promptRule: 'different' }, imgthink: 'x' });
+    const kZh = makeCacheKey({ chatId: 'c', messageId: 1, blockIndex: 0, rule: { ...RULE_REAL, outputLanguage: 'zh' }, imgthink: 'x' });
+    const kEn = makeCacheKey({ chatId: 'c', messageId: 1, blockIndex: 0, rule: { ...RULE_REAL, outputLanguage: 'en' }, imgthink: 'x' });
+    const kEnOriginal = makeCacheKey({ chatId: 'c', messageId: 1, blockIndex: 0, rule: { ...RULE_REAL, outputLanguage: 'en', allowOriginalText: true }, imgthink: 'x' });
     assert.equal(k1, k2);
     assert.notEqual(k1, k3);
+    assert.notEqual(k1, kZh, 'outputLanguage participates in the prompt cache key');
+    assert.notEqual(kZh, kEn);
+    assert.notEqual(kEn, kEnOriginal, 'allowOriginalText participates in the prompt cache key');
 });
 
 test('appendAdapterLog appends and caps logs', () => {
@@ -440,8 +533,8 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
         id: 'set-src',
         name: '我的规则集',
         rules: [
-            { id: 'rule-a', name: '写实', enabled: true, priority: 120, keywords: ['写实', '真实'], regex: ['/photoreal/i'], targetProfile: 'krea2', fixedPositive: 'cinematic', fixedPositiveEnd: 'film grain', fixedNegative: 'deformed', useHostNegative: true, promptRule: 'prompt A' },
-            { id: 'rule-b', name: '停用规则', enabled: false, priority: 50, keywords: ['停用'], targetProfile: 'anima', promptRule: 'prompt B' },
+            { id: 'rule-a', name: '写实', enabled: true, priority: 120, keywords: ['写实', '真实'], regex: ['/photoreal/i'], targetProfile: 'krea2', fixedPositive: 'cinematic', fixedPositiveEnd: 'film grain', fixedNegative: 'deformed', useHostNegative: true, promptRule: 'prompt A', outputLanguage: 'zh', allowOriginalText: false },
+            { id: 'rule-b', name: '停用规则', enabled: false, priority: 50, keywords: ['停用'], targetProfile: 'anima', promptRule: 'prompt B', outputLanguage: 'en', allowOriginalText: true },
         ],
     });
     const exported = serializeRuleSet(sourceSet);
@@ -455,6 +548,10 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
     assert.equal(exported.rules[0].fixedPositiveEnd, 'film grain');
     assert.equal(exported.rules[0].fixedNegative, 'deformed');
     assert.equal(exported.rules[0].useHostNegative, true);
+    assert.equal(exported.rules[0].outputLanguage, 'zh');
+    assert.equal(exported.rules[0].allowOriginalText, false);
+    assert.equal(exported.rules[1].outputLanguage, 'en');
+    assert.equal(exported.rules[1].allowOriginalText, true);
 
     const parsed = parseImportedRuleSet(JSON.stringify(exported));
     assert.equal(parsed.ok, true);
@@ -471,6 +568,10 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
     assert.equal(parsed.ruleSet.rules[0].fixedPositiveEnd, 'film grain');
     assert.equal(parsed.ruleSet.rules[0].fixedNegative, 'deformed');
     assert.equal(parsed.ruleSet.rules[0].useHostNegative, true);
+    assert.equal(parsed.ruleSet.rules[0].outputLanguage, 'zh');
+    assert.equal(parsed.ruleSet.rules[0].allowOriginalText, false);
+    assert.equal(parsed.ruleSet.rules[1].outputLanguage, 'en');
+    assert.equal(parsed.ruleSet.rules[1].allowOriginalText, true);
     assert.equal(parsed.ruleSet.rules[1].fixedPositive, '');
     assert.equal(parsed.ruleSet.rules[1].useHostNegative, false);
     assert.notEqual(parsed.ruleSet.rules[0].id, parsed.ruleSet.rules[1].id);
@@ -483,6 +584,25 @@ test('serializeRuleSet / parseImportedRuleSet round-trip with fresh ids and vali
     const wrappedRules = parseImportedRuleSet({ name: '包装', rules: [{ name: 'B', keywords: ['b'], promptRule: 'q' }] });
     assert.equal(wrappedRules.ok, true);
     assert.equal(wrappedRules.ruleSet.name, '包装');
+    // Old exports without language fields are inferred once on import; an
+    // explicit auto choice in a new export is preserved.
+    const legacyImport = parseImportedRuleSet({
+        format: RULE_SET_EXPORT_FORMAT,
+        version: 2,
+        name: '旧导出',
+        rules: [
+            { name: '旧中文', keywords: ['写实'], targetProfile: 'qwen', promptRule: ZH_PROMPT_RULE },
+            { name: '旧英文', keywords: ['动漫'], targetProfile: 'anima', promptRule: EN_PROMPT_RULE },
+            { name: '旧海报', keywords: ['海报'], targetProfile: 'qwen', promptRule: POSTER_PROMPT_RULE },
+            { name: '显式自动', keywords: ['任意'], targetProfile: 'qwen', promptRule: ZH_PROMPT_RULE, outputLanguage: 'auto' },
+        ],
+    });
+    assert.equal(legacyImport.ok, true);
+    assert.equal(legacyImport.ruleSet.rules[0].outputLanguage, 'zh');
+    assert.equal(legacyImport.ruleSet.rules[1].outputLanguage, 'en');
+    assert.equal(legacyImport.ruleSet.rules[2].outputLanguage, 'en');
+    assert.equal(legacyImport.ruleSet.rules[2].allowOriginalText, true);
+    assert.equal(legacyImport.ruleSet.rules[3].outputLanguage, 'auto');
 
     assert.equal(parseImportedRuleSet('{not json').ok, false);
     assert.equal(parseImportedRuleSet(JSON.stringify({ name: 'x' })).ok, false);

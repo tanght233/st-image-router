@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeAdapterSettings, parseImageBlocks, saveBlockDecision } from '../adapter.js';
+import { normalizeAdapterSettings, normalizeRule, parseImageBlocks, saveBlockDecision, makeCacheKey } from '../adapter.js';
 import { makeManualDecision } from '../router.js';
 import { ROUTED_PROMPT_INFO_MAP_KEY } from '../interceptor.js';
 import {
@@ -10,6 +10,7 @@ import {
     clearRouterCache,
     getRouterCacheSize,
     clearPromptCache,
+    generatePromptForRule,
     installPromptAdapterEngine,
     syncRouteRegenButtons,
     __engineTest__,
@@ -482,6 +483,121 @@ test('same-rule prompt is reused, but editing that rule promptRule invalidates t
     }
 });
 
+test('zh rule rejects English Rewriter output, retries and accepts Chinese output', async () => {
+    const zhRule = normalizeRule({
+        id: 'zh', name: 'QWEN IMG 2.1中文', enabled: true, priority: 100, targetProfile: 'qwen',
+        match: { fields: ['画风判断'], anyOf: ['写实', '摄影'] },
+        promptRule: '只输出一段单行纯中文画面描述',
+        outputLanguage: 'zh',
+    });
+    const cfg = makeCfg({ routingMode: 'rule', fallbackRuleId: 'zh', rules: [zhRule] });
+    const raw = `<image><imgthink>\n画风判断: 写实摄影\n</imgthink>\nimage###old english prompt for this block###\n</image>`;
+    const message = { mes: raw, swipes: [raw], swipe_id: 0, extra: {} };
+    const ctx = makeCtx(cfg, { chat: [message] });
+    let clicked = 0;
+    const nativeBtn = { isConnected: true, disabled: true, dataset: {}, click: () => { clicked += 1; } };
+    const english = 'Cinematic realistic photography, medium shot, cold rainy night lighting, a young woman on a muddy mountain path.';
+    const chinese = '写实摄影风格，中景，冷灰蓝色雨夜光线，一位年轻女子穿着浅紫色衣物站在泥泞山路上，黑发被雨打湿贴在脸颊。';
+    const fetchImpl = makeFetch((body, index) => (index === 0 ? english : chinese));
+    const originalFetch = globalThis.fetch;
+    const originalST = globalThis.SillyTavern;
+    globalThis.fetch = fetchImpl;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        await __engineTest__.handleRouteRegenClick(0, 0, nativeBtn, null, {});
+        assert.equal(fetchImpl.calls.length, 2, 'English output must be rejected once and retried');
+        assert.match(JSON.stringify(fetchImpl.calls[1].body.messages), /要求输出中文提示词/);
+        assert.equal(parseImageBlocks(message.mes)[0].originalPrompt, chinese);
+        assert.equal(message.extra.stImageRouter.blocks['0:0'].ruleId, 'zh');
+        assert.equal(clicked, 1);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.SillyTavern = originalST;
+    }
+});
+
+test('prompt cache hits are revalidated against the current rule language policy', async () => {
+    const baseRule = normalizeRule({
+        id: 'zh-cache', name: '中文缓存规则', targetProfile: 'qwen',
+        promptRule: '按规则写生图提示词',
+        outputLanguage: 'auto',
+    });
+    const zhRule = normalizeRule({ ...baseRule, outputLanguage: 'zh' });
+    const cfg = makeCfg({ cache: true, retries: 1 });
+    const profile = { api_url: 'http://llm.test/v1', model: 'writer-model', api_key: 'test-key' };
+    const english = 'Cinematic realistic photography, medium shot, cold rainy night lighting, a young woman standing on a muddy mountain path.';
+    const chinese = '写实摄影风格，中景，冷灰蓝色雨夜光线，一位年轻女子穿着浅紫色衣物站在泥泞山路上，黑发被雨打湿贴在脸颊。';
+    const fetchImpl = makeFetch((body, index) => (index === 0 ? english : chinese));
+    const cacheKey = makeCacheKey({ chatId: 'c', messageId: 1, blockIndex: 0, rule: baseRule, imgthink: '画风判断: 写实摄影' });
+
+    const first = await generatePromptForRule({
+        rule: baseRule, imgthink: '画风判断: 写实摄影', profile, settings: cfg, fetchImpl, cacheKey, useCache: true,
+    });
+    assert.equal(first.cached, false);
+    assert.equal(first.prompt, english);
+    assert.equal(fetchImpl.calls.length, 1);
+
+    // Same rule id/promptRule/imgthink, only the policy changed. The key
+    // changes in real flows; even if a stale entry is reached, a cache hit
+    // must validate against the current rule before being returned.
+    const staleKey = 'fixed-policy-cache-key';
+    const seedFetch = makeFetch(() => english);
+    const seeded = await generatePromptForRule({
+        rule: baseRule, imgthink: '画风判断: 写实摄影', profile, settings: cfg, fetchImpl: seedFetch, cacheKey: staleKey, useCache: true,
+    });
+    assert.equal(seeded.cached, false);
+    assert.equal(seedFetch.calls.length, 1);
+    const refreshed = await generatePromptForRule({
+        rule: zhRule, imgthink: '画风判断: 写实摄影', profile, settings: cfg, fetchImpl: makeFetch(() => chinese), cacheKey: staleKey, useCache: true,
+    });
+    assert.equal(refreshed.cached, false, 'invalid cached prompt is deleted and regenerated');
+    assert.equal(refreshed.prompt, chinese);
+    let callsAfterRefresh = 0;
+    const cachedAgain = await generatePromptForRule({
+        rule: zhRule, imgthink: '画风判断: 写实摄影', profile, settings: cfg,
+        fetchImpl: makeFetch(() => { callsAfterRefresh += 1; return chinese; }), cacheKey: staleKey, useCache: true,
+    });
+    assert.equal(cachedAgain.cached, true);
+    assert.equal(cachedAgain.prompt, chinese);
+    assert.equal(callsAfterRefresh, 0);
+});
+
+test('old English prompt stored under a zh rule is not reused on reroute', async () => {
+    const zhRule = normalizeRule({
+        id: 'qwen', name: 'QWEN IMG 2.1中文', enabled: true, priority: 100, targetProfile: 'qwen',
+        match: { fields: ['画风判断'], anyOf: ['写实', '摄影'] },
+        promptRule: '按规则写生图提示词', outputLanguage: 'zh',
+    });
+    const cfg = makeCfg({ routingMode: 'rule', fallbackRuleId: 'qwen', rules: [zhRule] });
+    const oldPrompt = 'Cinematic realistic photography, medium shot, cold rainy night lighting, a young woman standing on a muddy mountain path.';
+    const raw = `<image><imgthink>\n画风判断: 写实摄影\n</imgthink>\nimage###${oldPrompt}###\n</image>`;
+    const message = { mes: raw, swipes: [raw], swipe_id: 0, extra: {} };
+    const ctx = makeCtx(cfg, { chat: [message] });
+    const block = parseImageBlocks(message.mes)[0];
+    saveBlockDecision(message, {
+        swipeId: 0, blockIndex: 0, imgthink: block.imgthink, prompt: oldPrompt,
+        decision: makeManualDecision(zhRule, { ruleSetId: cfg.activeRuleSetId }),
+        model: 'qwen-fixture.safetensors',
+    });
+    const chinese = '写实摄影风格，中景，冷灰蓝色雨夜光线，一位年轻女子穿着浅紫色衣物站在泥泞山路上，黑发被雨打湿贴在脸颊。';
+    const fetchImpl = makeFetch(() => chinese);
+    let clicked = 0;
+    const nativeBtn = { isConnected: true, disabled: true, dataset: {}, click: () => { clicked += 1; } };
+    const originalFetch = globalThis.fetch;
+    const originalST = globalThis.SillyTavern;
+    globalThis.fetch = fetchImpl;
+    globalThis.SillyTavern = { getContext: () => ctx };
+    try {
+        await __engineTest__.handleRouteRegenClick(0, 0, nativeBtn, null, {});
+        assert.equal(fetchImpl.calls.length, 1, 'old English prompt under zh rule must be rewritten');
+        assert.equal(parseImageBlocks(message.mes)[0].originalPrompt, chinese);
+        assert.equal(clicked, 1);
+    } finally {
+        globalThis.fetch = originalFetch;
+        globalThis.SillyTavern = originalST;
+    }
+});
+
 function installFakeDom(messageId) {
     const previousDocument = globalThis.document;
     const previousCss = globalThis.CSS;
@@ -756,7 +872,7 @@ test('llm_full mode calls the Rewriter model once with candidate promptRules and
 });
 
 test('llm_full invalid prompt or non-JSON degrades to the rule engine and returns no fullPrompt', async () => {
-    const rules = BASE_RULES.map((rule) => (rule.id === 'krea' ? { ...rule, promptRule: '只输出英文提示词' } : rule));
+    const rules = BASE_RULES.map((rule) => (rule.id === 'krea' ? { ...rule, promptRule: '只输出英文提示词', outputLanguage: 'en' } : rule));
     const cfg = makeCfg({ routingMode: 'llm_full', rules });
     const ctx = makeCtx(cfg);
     let fetchImpl = makeFetch(() => JSON.stringify({ ruleId: 'krea', reason: '选它', prompt: '写实画面，中文提示词' }));
@@ -797,6 +913,20 @@ test('llm_full results are cached including prompts and invalidate when a prompt
     });
     await resolveRouteForBlock({ imgthink, cfg: changedCfg, ctx, fetchImpl });
     assert.equal(fetchImpl.calls.length, 2, 'promptRule change must invalidate full LLM cache');
+
+    const zhPrompt = '写实摄影风格，中景，冷灰蓝色雨夜光线，一位年轻女子穿着浅紫色衣物站在泥泞山路上，黑发被雨打湿贴在脸颊。';
+    const zhCfg = makeCfg({
+        routingMode: 'llm_full',
+        rules: BASE_RULES.map((rule) => (rule.id === 'qwen' ? { ...rule, outputLanguage: 'zh' } : rule)),
+    });
+    const zhFetch = makeFetch(() => JSON.stringify({ ruleId: 'qwen', reason: '写实', prompt: zhPrompt }));
+    const zhFirst = await resolveRouteForBlock({ imgthink, cfg: zhCfg, ctx, fetchImpl: zhFetch });
+    assert.equal(zhFirst.decision.stage, 'full_llm');
+    assert.equal(zhFirst.fullPrompt, zhPrompt);
+    assert.equal(zhFetch.calls.length, 1, 'outputLanguage change must invalidate full LLM cache');
+    const zhSecond = await resolveRouteForBlock({ imgthink, cfg: zhCfg, ctx, fetchImpl: zhFetch });
+    assert.equal(zhSecond.decision.router.cached, true);
+    assert.equal(zhFetch.calls.length, 1);
 });
 
 test('processMessage llm_full auto flow makes one LLM call, stores full_llm decision and clicks native button', async () => {

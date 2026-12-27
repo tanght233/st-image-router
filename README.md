@@ -72,6 +72,8 @@ SillyTavern 第三方扩展：读取主聊天预设输出的 `<imgthink>` 画面
       - 固定提示词 `fixedPositive` / `fixedPositiveEnd` / `fixedNegative`：本规则专属的固定正面前缀、正面后置和固定负面；留空则不加。Anima 可填 `masterpiece, best quality, score_7, safe` 前置、`best quality, amazing quality, very aesthetic, absurdres` 后置，以及 `worst quality, low quality, score_1, score_2, score_3, artist name` 负面；
       - `useHostNegative`：勾选后会把宿主当前预设负面和 `UCP_comfyui` 放在本规则固定负面之前；不勾选则只用本规则 `fixedNegative`，避免把 Anima 的 `photo, realism` 等负面套给写实模型/Qwen；
       - 生图提示词规则 `promptRule`：只作为 Rewriter 的 system prompt，按目标模型的提示词格式编辑；
+      - 输出语言校验 `outputLanguage`：`auto`（默认，不限制语言）/ `zh`（中文为主：汉字少于 8 个或汉字数不足英文词数 2 倍时拒绝重试）/ `en`（英文为主：出现 CJK 字符会被拒绝）。语言策略由本字段决定，运行时不再从 `promptRule` 正文猜；改写规则的目标语言后请同步调整此项；
+      - `allowOriginalText`：仅 `outputLanguage=en` 时生效；允许画面原文/海报文字保留 CJK（整段仍须以拉丁字母为主），例如“英文海报提示词里原样保留中文标题”。规则命中仍只读取 `<imgthink>` 的字段，与输出语言校验互不影响；
    - 「模型与 LLM」分页顶部的「关闭 / 开启宿主自动 LLM 生图与自动点击」是可反复切换的按钮：适配器自动处理时建议保持关闭，关闭「自动生图」时也会自动把它们关闭；需要恢复宿主原行为时可再点一次开启；
    - 在「测试与日志」分页可用「规则测试器」粘贴一段 imgthink：会按当前路由模式/基底设置执行真实判定（需要时调用 Router 或全流程 LLM），显示全字段、命中阶段、证据、降级原因和试生成结果（不会生图）。
 3. 参考规则集：[`examples/rules.example.json`](examples/rules.example.json)，可在界面「导入」直接导入。其中 `targetProfile` 名称只是示例，导入后需改成你自己的档案名。
@@ -131,6 +133,8 @@ node patch-chatu8-host.mjs --restore   # 从备份还原
 | 规则 `fixedPositiveEnd` | `''` | 固定正面后置，拼在主提示词之后；可放 AQT 等质量标签；留空不加 |
 | 规则 `fixedNegative` | `''` | 该规则专属固定负面；留空则不加 |
 | 规则 `useHostNegative` | `false` | 为 `true` 时在固定负面之前叠加宿主当前预设负面与 `UCP_comfyui`；默认不继承 |
+| 规则 `outputLanguage` | `auto` | 输出语言策略：`auto` 不校验；`zh` 要求中文为主、拒绝英文为主的结果；`en` 要求英文为主、拒绝 CJK 结果（可配合 `allowOriginalText`） |
+| 规则 `allowOriginalText` | `false` | 仅 `en` 有效：允许画面原文/海报文字保留 CJK，但整段仍须以拉丁字母为主；防止整段中文成品借豁免通过 |
 | `unmatched` / `defaultRuleId` | 旧字段别名 | 仅为兼容旧调用保留；运行时读取/同步 `fallbackRuleId`，界面只编辑 `fallbackRuleId` |
 
 ## 目录结构
@@ -169,13 +173,13 @@ node --test tests/adapter.test.mjs tests/router.test.mjs tests/engine-routing.te
 npm test
 ```
 
-当前 106 项测试覆盖：旧 51 项回归（规则集迁移/选择、占位符、拦截器、工作流模板、宿主补丁等）+ 全字段解析（含旧配置的斜杠/括号/长字段名）、结构化条件与无效正则诊断、v2→v3 迁移、规则集新字段导入导出、三阶段优先级、LLM 白名单校验与故障降级、全流程 LLM 一步模式的 JSON/规则 id/提示词格式校验与降级/缓存、规则级固定正负面组合/标签去重/宿主负面 opt-in、默认规则固定提示词一次性迁移、宿主补丁 V3 参数面板修正与 V1/V2 迁移、决策持久化/过期、角色会话绑定（真实 `writeExtensionField` 桩）、真实引擎自动流程（含 swipe 同步/竞态取消）与手动指定规则单块重画、外部 AbortSignal 取消、设置页渲染/四种模式卡片/宿主开关/字段处理器持久化、复制规则深拷贝与唯一命名、分页与折叠状态记忆、`autoGenerate=false` 仅改写不点击且保留手动路由、点击守卫一次性放行已准备路由、开关持久化与宿主自动开关联动、`showDecisionPanel` 归一化/开关持久化/关闭时移除决策面板、路由 DOM 变更过滤器（忽略自身界面/图片预览、响应新消息与图片按钮）、API Key 不泄露。
+当前 115 项测试覆盖：旧 51 项回归（规则集迁移/选择、占位符、拦截器、工作流模板、宿主补丁等）+ 全字段解析（含旧配置的斜杠/括号/长字段名）、结构化条件与无效正则诊断、v2→v3 迁移、规则集新字段导入导出、三阶段优先级、LLM 白名单校验与故障降级、全流程 LLM 一步模式的 JSON/规则 id/提示词格式校验与降级/缓存、规则级固定正负面组合/标签去重/宿主负面 opt-in、默认规则固定提示词一次性迁移、输出语言策略（旧配置一次性推断迁移、`zh`/`en`/`auto` 对称校验、海报原文例外、缓存命中重校验、缓存键与全流程 LLM 缓存失效、同规则旧英文提示词不再复用）、宿主补丁 V3 参数面板修正与 V1/V2 迁移、决策持久化/过期、角色会话绑定（真实 `writeExtensionField` 桩）、真实引擎自动流程（含 swipe 同步/竞态取消）与手动指定规则单块重画、外部 AbortSignal 取消、设置页渲染/四种模式卡片/宿主开关/字段处理器持久化、复制规则深拷贝与唯一命名、分页与折叠状态记忆、`autoGenerate=false` 仅改写不点击且保留手动路由、点击守卫一次性放行已准备路由、开关持久化与宿主自动开关联动、`showDecisionPanel` 归一化/开关持久化/关闭时移除决策面板、路由 DOM 变更过滤器（忽略自身界面/图片预览、响应新消息与图片按钮）、API Key 不泄露。
 
 ## 已知限制
 
 - 只处理带 `<imgthink>` + 占位符的生图块；旧的 `image###提示词###` 直出图不会自动路由。
 - 不自动展开 `${...}$` 角色/服装槽位；请让主预设直接写出完整外貌与服装描述。
-- 提示词缓存为页面内存，刷新后清空；缓存键包含规则 `promptRule`，修改规则后不会命中旧缓存。
+- 提示词缓存为页面内存，刷新后清空；缓存键包含规则 `promptRule`、`outputLanguage`、`allowOriginalText`，修改规则后不会命中旧缓存；即使命中也会先按当前规则重新校验，不通过会删缓存并重写。
 - v3 在至少有一条可用规则时不会漏单：LLM 失败或规则未命中会按 `fallbackRuleId` → 第一条可用规则（`fallback.lastResort`）兜底；显式兜底忽略 `enabled`。只有完全没有任何可用规则时才禁用该块并明确报错。旧的 `unmatched: "skip"` 不再直接阻止 last-resort。
 - 阶段 2 基底直通只省掉 Router LLM，不省掉 Rewriter；提示词已存在且通过目标规则校验、或命中 Rewriter 缓存时才会跳过改写。
 - Router 是独立的一次 LLM 调用，需要可用的 profile；若 Router 失败会降级规则/兜底并记录错误码，不会中断出图，也不会污染 `promptRule`。
@@ -183,6 +187,7 @@ npm test
 - 固定提示词在点击生图、拦截器渲染目标工作流时拼接；修改规则中的固定正负面后，需要对图片重新路由/重画才会更新已保存的提示词，不会自动重写历史消息。固定正负面不参与 Router 选模，也不影响 Rewriter 主提示词缓存键。
 - 默认不继承宿主 `yushe[yusheid_comfyui]` 的固定正面或 `UCP_comfyui`；需要时请在规则里填写，或勾选 `useHostNegative`（只叠加负面）。宿主全局正面预设 `AQT_comfyui` 不会自动加到规则固定正面里。
 - 默认三条规则（`sir-rule-qwen-nl` / `sir-rule-realistic-krea2` / `sir-rule-anime-anima`）在新版首次加载配置时会一次性迁移固定提示词默认值（`fixedPromptDefaultsVersion: 1`），界面初始化时自动保存；之后在 UI 里清空这些字段不会再次自动补回。若旧标签页仍用旧内存覆盖 `settings.json`，刷新到新页面后会自动重新迁移并保存。
+- 输出语言字段 `outputLanguage` / `allowOriginalText` 在旧配置升级（`ruleLanguagePolicyVersion: 1`）或导入旧规则集时按 `promptRule` 的正向输出指令一次性推断补齐；无法判断的规则归 `auto`（不限制），之后始终以显式字段为准。运行时规则命中只读 `<imgthink>` 字段，语言校验只读规则的显式策略，不再扫描 `promptRule` 关键词。
 - `llm_full` 全流程模式只对动态分发生效：阶段 1 硬覆盖命中时仍直接锁规则并用普通 Rewriter；该模式会把所有候选的能力卡和各组 `promptRule` 一起发给 Rewriter 模型，因此输出提示词容量、耗时与费用都高于独立 Router（后者仅 96 tokens）；任一步校验失败都会回退到规则引擎 + 普通 Rewriter。
 - 多图时需等待同一消息所有块的 LLM 改写完成才开始点击生图。
 - 宿主补丁依赖 st-chatu8 内部函数结构，st-chatu8 大版本更新后请先运行 `--status` / `--apply` 检查。

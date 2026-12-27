@@ -486,9 +486,17 @@ test('full LLM messages include promptRules and parser validates schema, whiteli
     assert.equal(fenced.ok, true);
     assert.equal(fenced.ruleId, 'qwen');
     assert.equal(fenced.reason, '');
-    // Krea's promptRule declares English-only without a text exception.
-    const englishKrea = candidates.map((rule) => (rule.id === 'krea' ? { ...rule, promptRule: '只输出英文提示词' } : rule));
+    // Language policy comes from the explicit field, never from promptRule text.
+    const englishKrea = candidates.map((rule) => (rule.id === 'krea' ? { ...rule, outputLanguage: 'en' } : rule));
     assert.equal(parseFullLlmOutput('{"ruleId":"krea","prompt":"写实画面，中文提示词"}', englishKrea, allRules).errorCode, 'full.invalidPrompt');
+    const chineseQwen = candidates.map((rule) => (rule.id === 'qwen' ? { ...rule, outputLanguage: 'zh' } : rule));
+    const englishForChinese = parseFullLlmOutput('{"ruleId":"qwen","prompt":"A realistic cinematic photo of a woman in a white shirt."}', chineseQwen, allRules);
+    assert.equal(englishForChinese.errorCode, 'full.invalidPrompt');
+    assert.match(englishForChinese.error, /中文提示词/);
+    assert.equal(
+        parseFullLlmOutput('{"ruleId":"qwen","prompt":"写实摄影风格，中景，冷灰蓝色雨夜光线，一位年轻女子穿着浅紫色衣物站在泥泞山路上，黑发被雨打湿贴在脸颊。"}', chineseQwen, allRules).ok,
+        true,
+    );
     assert.equal(parseFullLlmOutput('{"ruleId":"qwen"}', candidates, allRules).errorCode, 'router.invalidSchema');
     assert.equal(parseFullLlmOutput('{"ruleId":"qwen","prompt":"A realistic cinematic photo of a woman."', candidates, allRules).errorCode, 'router.nonJson');
     assert.equal(parseFullLlmOutput('[]', candidates, allRules).errorCode, 'router.invalidSchema');
@@ -499,6 +507,18 @@ test('full LLM messages include promptRules and parser validates schema, whiteli
     const changedPrompt = candidates.map((rule) => (rule.id === 'qwen' ? { ...rule, promptRule: rule.promptRule + ' changed' } : rule));
     const changedKey = buildFullLlmCacheKey({ parsed: prepared.parsed, candidates: changedPrompt, profile: 'writer:model', routingMode: 'llm_full' });
     assert.notEqual(baseKey, changedKey);
+    const changedLanguage = candidates.map((rule) => (rule.id === 'qwen' ? { ...rule, outputLanguage: 'zh' } : rule));
+    assert.notEqual(
+        baseKey,
+        buildFullLlmCacheKey({ parsed: prepared.parsed, candidates: changedLanguage, profile: 'writer:model', routingMode: 'llm_full' }),
+        'changing outputLanguage must invalidate cached full-LLM prompts',
+    );
+    const changedOriginalText = candidates.map((rule) => (rule.id === 'qwen' ? { ...rule, allowOriginalText: true } : rule));
+    assert.notEqual(
+        baseKey,
+        buildFullLlmCacheKey({ parsed: prepared.parsed, candidates: changedOriginalText, profile: 'writer:model', routingMode: 'llm_full' }),
+        'changing allowOriginalText must invalidate cached full-LLM prompts',
+    );
     assert.notEqual(baseKey, buildFullLlmCacheKey({ parsed: prepared.parsed, candidates, profile: 'writer:model', routingMode: 'rule' }));
 });
 

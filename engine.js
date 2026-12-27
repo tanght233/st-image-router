@@ -217,7 +217,10 @@ export async function generatePromptForRule({
     const cfg = normalizeAdapterSettings(settings || {});
     const key = cacheKey || makeCacheKey({ chatId: '', messageId: '', blockIndex: '', rule, imgthink });
     if (useCache && cfg.cache && cacheKey && promptCache.has(cacheKey)) {
-        return { prompt: promptCache.get(cacheKey), cached: true, attempts: 0 };
+        const validCached = validateGeneratedPrompt(promptCache.get(cacheKey), rule);
+        if (validCached.ok) return { prompt: validCached.prompt, cached: true, attempts: 0 };
+        // Never let a cached prompt bypass the current rule's language policy.
+        promptCache.delete(cacheKey);
     }
     const baseMessages = buildLlmMessages({ rule, imgthink });
     let messages = baseMessages;

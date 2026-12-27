@@ -21,12 +21,14 @@ function makeCtx() {
             {
                 id: 'qwen', name: 'Qwen 主规则', enabled: true, priority: 100, targetProfile: 'qwen', promptRule: 'qwen rewrite rule', capabilityCard: '中文海报排版；不擅长硬核 R18',
                 fixedPositive: 'cinematic, masterpiece', fixedPositiveEnd: 'sharp focus', fixedNegative: 'lowres, bad anatomy', useHostNegative: false,
+                outputLanguage: 'zh', allowOriginalText: false,
                 match: { fields: ['画风判断'], anyOf: ['写实', '海报'] },
                 override: { when: { fieldsNonEmpty: ['画面文字'] }, reason: '画面含文字排版' },
                 baseReject: { when: { fields: ['服装', '动作'], anyOf: ['硬核', 'R18'] }, reason: '基底不适合硬核 R18' },
             },
             {
                 id: 'krea', name: 'Krea NSFW', enabled: true, priority: 120, targetProfile: 'krea2', promptRule: 'krea rewrite rule', capabilityCard: '硬核写实 R18',
+                outputLanguage: 'en',
                 match: { fields: ['画风判断'], allOf: [['写实', '真人'], ['硬核', 'R18']], exclude: ['二次元'] },
             },
             {
@@ -104,6 +106,11 @@ test('buildPaneHtml renders v3 global routing settings, base binding and expande
         assert.match(html, /data-rule-field="fixedPositiveEnd"[^>]*>sharp focus<\/textarea>/);
         assert.match(html, /data-rule-field="fixedNegative"[^>]*>lowres, bad anatomy<\/textarea>/);
         assert.match(html, /data-rule-field="useHostNegative"/);
+        assert.match(html, /data-rule-field="outputLanguage"/);
+        assert.match(html, /<option value="zh" selected>中文为主（拒绝英文为主的成品）<\/option>/);
+        assert.match(html, /data-rule-field="allowOriginalText"/);
+        assert.match(html, /允许画面原文\/海报文字保留 CJK/);
+        assert.match(html, /输出语言校验/);
         assert.match(html, /固定提示词（本规则专属）/);
         assert.match(html, /固定正面（前置）/);
         assert.match(html, /固定正面（后置）/);
@@ -219,6 +226,14 @@ test('UI field handlers persist structured match/guards, router settings and bin
         __test__.setRuleField(ruleTarget('anima', 'override.reason', '先填原因'));
         assert.equal(getRule('anima').override.reason, '先填原因');
         assert.equal(conditionHasCriteria(getRule('anima').override.when), false);
+        __test__.setRuleField(ruleTarget('qwen', 'outputLanguage', 'en', 'select-one'));
+        assert.equal(getRule('qwen').outputLanguage, 'en', 'output language select persists');
+        __test__.setRuleField({ ...ruleTarget('qwen', 'allowOriginalText', '', 'checkbox'), checked: true });
+        assert.equal(getRule('qwen').allowOriginalText, true, 'original-text exception checkbox persists');
+        __test__.setRuleField(ruleTarget('qwen', 'outputLanguage', 'invalid', 'select-one'));
+        assert.equal(getRule('qwen').outputLanguage, 'auto', 'invalid output language falls back to auto');
+        __test__.setRuleField({ ...ruleTarget('qwen', 'allowOriginalText', '', 'checkbox'), checked: false });
+        assert.equal(getRule('qwen').allowOriginalText, false);
 
         __test__.setGlobalField(globalTarget('routingMode', 'hybrid'));
         assert.equal(ctx.extensionSettings['st-image-router'].routingMode, 'hybrid');
@@ -320,7 +335,7 @@ test('duplicateRule deep-copies every rule field, inserts a uniquely named copy 
 
         const original = cfg.rules.find((rule) => rule.id === 'qwen');
         const copy = cfg.rules.find((rule) => rule.id === first.id);
-        for (const field of ['enabled', 'priority', 'targetProfile', 'capabilityCard', 'promptRule', 'fixedPositive', 'fixedPositiveEnd', 'fixedNegative', 'useHostNegative']) {
+        for (const field of ['enabled', 'priority', 'targetProfile', 'capabilityCard', 'promptRule', 'fixedPositive', 'fixedPositiveEnd', 'fixedNegative', 'useHostNegative', 'outputLanguage', 'allowOriginalText']) {
             assert.deepEqual(copy[field], original[field], `copied field ${field}`);
         }
         assert.deepEqual(copy.match, original.match);
@@ -345,6 +360,8 @@ test('duplicateRule deep-copies every rule field, inserts a uniquely named copy 
         savedCopy.override.reason = '突变';
         savedCopy.baseReject.when.anyOf.push('突变');
         savedCopy.fixedPositive = '突变';
+        savedCopy.outputLanguage = 'en';
+        savedCopy.allowOriginalText = true;
         savedCopy.keywords.push('突变');
         assert.equal(savedOriginal.name, 'Qwen 主规则');
         assert.deepEqual(savedOriginal.match.anyOf, ['写实', '海报']);
@@ -353,6 +370,8 @@ test('duplicateRule deep-copies every rule field, inserts a uniquely named copy 
         assert.equal(savedOriginal.override.reason, '画面含文字排版');
         assert.deepEqual(savedOriginal.baseReject.when.anyOf, ['硬核', 'R18']);
         assert.equal(savedOriginal.fixedPositive, 'cinematic, masterpiece');
+        assert.equal(savedOriginal.outputLanguage, 'zh');
+        assert.equal(savedOriginal.allowOriginalText, false);
         assert.deepEqual(savedOriginal.keywords, []);
     } finally {
         __test__.expandedRuleIds.clear();

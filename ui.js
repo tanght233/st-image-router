@@ -492,6 +492,17 @@ function ruleHtml(rule, index, profileItems = null) {
             <span class="sir2-field-label"><span class="sir2-check-inline"><input type="checkbox" data-rule-field="useHostNegative"${rule.useHostNegative ? ' checked' : ''}><span>叠加宿主全局负面</span></span> <span class="sir2-field-hint">开启后在本规则固定负面之前加上宿主当前预设负面和 UCP_comfyui；Anima 可开启，写实/Qwen 通常关闭</span></span>
           </label>
           <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label">输出语言校验 <span class="sir2-field-hint">按本项校验 Rewriter 成品；自动＝不限制语言。改写规则目标语言时请同步调整；不再从规则正文猜语言</span></span>
+            <select data-rule-field="outputLanguage">
+              <option value="auto"${(!rule.outputLanguage || rule.outputLanguage === 'auto') ? ' selected' : ''}>自动（不校验语言）</option>
+              <option value="zh"${rule.outputLanguage === 'zh' ? ' selected' : ''}>中文为主（拒绝英文为主的成品）</option>
+              <option value="en"${rule.outputLanguage === 'en' ? ' selected' : ''}>英文为主（拒绝 CJK 成品）</option>
+            </select>
+          </label>
+          <label class="sir2-field sir2-field-full">
+            <span class="sir2-field-label"><span class="sir2-check-inline"><input type="checkbox" data-rule-field="allowOriginalText"${rule.allowOriginalText ? ' checked' : ''}><span>允许画面原文/海报文字保留 CJK</span></span> <span class="sir2-field-hint">仅“英文为主”时生效；例如让海报上的中文原文原样保留，但整段仍须以英文为主</span></span>
+          </label>
+          <label class="sir2-field sir2-field-full">
             <span class="sir2-field-label">生图提示词规则 <span class="sir2-field-hint">人类可直接编辑；作为 LLM 的 system prompt</span></span>
             <textarea class="sir2-prompt-rule sir2-mono" data-rule-field="promptRule" rows="8" spellcheck="false">${escapeHtml(rule.promptRule || '')}</textarea>
           </label>`)}
@@ -996,6 +1007,8 @@ function setRuleField(target) {
     else if (key === 'fixedNegative') rule.fixedNegative = String(target.value || '');
     else if (key === 'useHostNegative') rule.useHostNegative = Boolean(target.checked);
     else if (key === 'promptRule') rule.promptRule = String(target.value);
+    else if (key === 'outputLanguage') rule.outputLanguage = ['auto', 'zh', 'en'].includes(target.value) ? target.value : 'auto';
+    else if (key === 'allowOriginalText') rule.allowOriginalText = Boolean(target.checked);
     else if (key === 'capabilityCard') rule.capabilityCard = String(target.value || '').trim();
     else if (key === 'override.reason') {
         const reason = String(target.value || '');
@@ -1634,8 +1647,10 @@ export function initRouterUI() {
     const rawCfg = ctx?.extensionSettings?.[SETTINGS_KEY];
     const needsFixedPromptDefaultsSave = Boolean(rawCfg && typeof rawCfg === 'object'
         && Number(rawCfg.fixedPromptDefaultsVersion || 0) < 1);
+    const needsRuleLanguagePolicySave = Boolean(rawCfg && typeof rawCfg === 'object'
+        && Number(rawCfg.ruleLanguagePolicyVersion || 0) < 1);
     const normalizedCfg = getSettings(ctx);
-    if (needsFixedPromptDefaultsSave && ctx?.extensionSettings) {
+    if ((needsFixedPromptDefaultsSave || needsRuleLanguagePolicySave) && ctx?.extensionSettings) {
         ctx.extensionSettings[SETTINGS_KEY] = normalizedCfg;
         try { ctx.saveSettingsDebounced?.(); } catch { /* ignore */ }
     }

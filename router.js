@@ -19,6 +19,8 @@ import {
     hashText,
     cleanLlmOutput,
     validateGeneratedPrompt,
+    getRuleOutputLanguage,
+    ruleAllowsOriginalText,
 } from './adapter.js';
 
 export const ROUTING_MODES = Object.freeze(['rule', 'llm', 'hybrid', 'llm_full']);
@@ -792,6 +794,8 @@ export function buildFullLlmCacheKey({ parsed, candidates, profile = '', routing
             card: String(rule.capabilityCard || ''),
             promptRule: String(rule.promptRule || ''),
             targetProfile: String(rule.targetProfile || ''),
+            outputLanguage: getRuleOutputLanguage(rule),
+            allowOriginalText: ruleAllowsOriginalText(rule),
         })),
     }));
 }

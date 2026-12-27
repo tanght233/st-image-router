@@ -29,6 +29,8 @@ export const RULE_SET_EXPORT_FORMAT = 'st-image-router-ruleset';
 export const SETTINGS_VERSION = 3;
 const FIXED_PROMPT_DEFAULTS_VERSION = 1;
 const ANIMA_TAG_PROMPT_MIGRATION_VERSION = 1;
+const RULE_LANGUAGE_POLICY_VERSION = 1;
+export const RULE_OUTPUT_LANGUAGES = Object.freeze(['auto', 'zh', 'en']);
 // Precise marker of the legacy "hybrid" Anima promptRule (dynamic tag prefix
 // + 2–3 natural-language sentences). Only a rule whose promptRule still
 // contains it is migrated once to the built-in tag-only default; any other
@@ -257,10 +259,83 @@ function clampNumber(value, min, max, fallback) {
     return Math.max(min, Math.min(max, n));
 }
 
-export function normalizeRule(raw, index = 0) {
+export function normalizeOutputLanguage(value, fallback = 'auto') {
+    const raw = String(value ?? '').trim().toLowerCase();
+    if (RULE_OUTPUT_LANGUAGES.includes(raw)) return raw;
+    return RULE_OUTPUT_LANGUAGES.includes(fallback) ? fallback : 'auto';
+}
+
+/**
+ * Legacy-only heuristic used once by settings migration and old rule-set
+ * import. Runtime validation never reads promptRule to decide the language.
+ * It scores positive output directives after masking naming/domain mentions
+ * and negated phrase lists ("严禁英文画风词", "保留英文名" etc.).
+ */
+export function inferOutputLanguageFromPromptRule(promptRule) {
+    const raw = String(promptRule || '');
+    if (!raw.trim()) return { outputLanguage: 'auto', allowOriginalText: false };
+    const allowOriginalText = /画面文字|原文文字|原文/.test(raw);
+    let zhScore = 0;
+    let enScore = 0;
+    const clauses = raw.replace(/[`*_#]/g, ' ').split(/[。；;\n]+/);
+    for (const clauseRaw of clauses) {
+        let clause = clauseRaw.trim();
+        if (!clause) continue;
+        // Proper nouns, naming rules and on-image text are not language
+        // directives for the whole prompt.
+        clause = clause
+            .replace(/(?:中文|英文|外文|标准|通用)名(?:字)?/g, ' ')
+            .replace(/(?:英文|中文)(?:画风|摄影)(?:[/、]?(?:摄影|画风))?词?/g, ' ')
+            .replace(/(?:英文|中文)(?:单词|字符)/g, ' ')
+            .replace(/中文字符|汉字/g, ' ')
+            .replace(/画面文字|原文文字|原文/g, ' ');
+        // Drop negative phrase lists that mention a language, e.g.
+        // "严禁换行、中文、解释..." or "不要输出中文".
+        clause = clause.replace(
+            /(?:严禁|禁止|不得|不要|不可|不能|避免|禁用|切勿|勿|不含|不包含|不出现)[^，,。；;\n]{0,20}?(?:英文|中文)[^，,。；;\n]{0,14}/g,
+            ' ',
+        );
+        const zhMatches = clause.match(
+            /纯中文|全中文|只用中文|仅用中文|一律使用中文|全部使用中文|使用中文|用中文|中文(?:自然语言|自然陈述句|陈述句|短句|句子|提示词|标签)|(?:输出|写出|生成|转写为|编译为)[^，,。；;\n]{0,14}中文/g,
+        ) || [];
+        const enMatches = clause.match(
+            /纯英文|全英文|只用英文|仅用英文|一律使用英文|全部使用英文|使用英文|用英文|英文(?:自然语言|自然陈述句|陈述句|短句|句子|提示词|标签|逗号分隔|小写)|(?:输出|写出|生成|转写为|编译为)[^，,。；;\n]{0,14}英文/g,
+        ) || [];
+        zhScore += zhMatches.length;
+        enScore += enMatches.length;
+    }
+    const outputLanguage = zhScore > enScore ? 'zh' : (enScore > zhScore ? 'en' : 'auto');
+    return {
+        outputLanguage,
+        allowOriginalText: outputLanguage === 'en' && allowOriginalText,
+    };
+}
+
+export function getRuleOutputLanguage(rule) {
+    return normalizeOutputLanguage(rule?.outputLanguage);
+}
+
+export function ruleAllowsOriginalText(rule) {
+    return rule?.allowOriginalText === true || rule?.allowOriginalText === 'true';
+}
+
+export function normalizeRule(raw, index = 0, options = null) {
     const input = raw && typeof raw === 'object' ? raw : {};
     const keywords = parseLineList(input.keywords || []);
     const regex = parseLineList(input.regex || []);
+    const explicitLanguage = RULE_OUTPUT_LANGUAGES.includes(String(input.outputLanguage || '').trim().toLowerCase());
+    let outputLanguage = explicitLanguage ? String(input.outputLanguage).trim().toLowerCase() : 'auto';
+    let allowOriginalText = input.allowOriginalText === true || input.allowOriginalText === 'true';
+    if (!explicitLanguage && options && options.inferLanguage) {
+        // One-time migration / legacy rule-set import only. Runtime language
+        // policy is always read from the explicit fields, never guessed from
+        // the human-edited promptRule text.
+        const inferred = inferOutputLanguageFromPromptRule(String(input.promptRule || ''));
+        outputLanguage = inferred.outputLanguage;
+        if (!Object.prototype.hasOwnProperty.call(input, 'allowOriginalText')) {
+            allowOriginalText = inferred.allowOriginalText;
+        }
+    }
     let match;
     const providedMatch = input.match && typeof input.match === 'object' && !Array.isArray(input.match)
         ? normalizeCondition(input.match)
@@ -305,16 +380,18 @@ export function normalizeRule(raw, index = 0) {
         fixedNegative: String(input.fixedNegative || '').trim(),
         useHostNegative: input.useHostNegative === true || input.useHostNegative === 'true',
         promptRule: String(input.promptRule || ''),
+        outputLanguage,
+        allowOriginalText,
     };
 }
 
-export function normalizeRuleSet(raw, index = 0) {
+export function normalizeRuleSet(raw, index = 0, options = null) {
     const input = raw && typeof raw === 'object' ? raw : {};
     const fallbackName = `规则集 ${index + 1}`;
     return {
         id: String(input.id || makeId('set')),
         name: String(input.name || fallbackName).trim() || fallbackName,
-        rules: (Array.isArray(input.rules) ? input.rules : []).map((rule, i) => normalizeRule(rule, i)),
+        rules: (Array.isArray(input.rules) ? input.rules : []).map((rule, i) => normalizeRule(rule, i, options)),
     };
 }
 
@@ -341,6 +418,8 @@ export function serializeRuleSet(ruleSet) {
             fixedNegative: rule.fixedNegative,
             useHostNegative: rule.useHostNegative,
             promptRule: rule.promptRule,
+            outputLanguage: rule.outputLanguage,
+            allowOriginalText: rule.allowOriginalText,
         })),
     };
 }
@@ -377,7 +456,9 @@ export function parseImportedRuleSet(raw) {
         return { ok: false, error: 'rules 内存在非法规则项' };
     }
     const name = String(setSource.name || data.name || '导入规则集').trim() || '导入规则集';
-    const rules = rulesSource.map((rule, index) => normalizeRule({ ...rule, id: makeId('rule') }, index));
+    // Old exports did not carry outputLanguage / allowOriginalText; infer
+    // them once on import. New exports keep their explicit values.
+    const rules = rulesSource.map((rule, index) => normalizeRule({ ...rule, id: makeId('rule') }, index, { inferLanguage: true }));
     for (let i = 0; i < rules.length; i += 1) {
         const errors = ruleRegexErrors(rules[i]);
         if (errors.length) {
@@ -397,6 +478,7 @@ export function createDefaultAdapterSettings() {
         version: SETTINGS_VERSION,
         fixedPromptDefaultsVersion: FIXED_PROMPT_DEFAULTS_VERSION,
         animaTagPromptMigrationVersion: ANIMA_TAG_PROMPT_MIGRATION_VERSION,
+        ruleLanguagePolicyVersion: RULE_LANGUAGE_POLICY_VERSION,
         enabled: false,
         autoGenerate: true,
         showDecisionPanel: true,
@@ -446,16 +528,18 @@ export function normalizeAdapterSettings(raw) {
     const rawMatchFields = Object.prototype.hasOwnProperty.call(input, 'matchFields')
         ? parseLineList(input.matchFields || [])
         : defaults.matchFields;
+    const applyLanguagePolicyMigration = (Number(input.ruleLanguagePolicyVersion) || 0) < RULE_LANGUAGE_POLICY_VERSION;
+    const ruleNormalizeOptions = applyLanguagePolicyMigration ? { inferLanguage: true } : null;
     let ruleSets = Array.isArray(input.ruleSets)
-        ? input.ruleSets.map((set, index) => normalizeRuleSet(set, index))
+        ? input.ruleSets.map((set, index) => normalizeRuleSet(set, index, ruleNormalizeOptions))
         : [];
     let activeRuleSetId = String(input.activeRuleSetId || '').trim();
     if (ruleSets.length === 0) {
         // Migrate legacy flat `rules` into the default rule set.
         const legacyRules = Array.isArray(input.rules)
-            ? input.rules.map((rule, index) => normalizeRule(rule, index))
+            ? input.rules.map((rule, index) => normalizeRule(rule, index, ruleNormalizeOptions))
             : [];
-        ruleSets = [normalizeRuleSet({ id: 'set-default', name: '默认规则集', rules: legacyRules }, 0)];
+        ruleSets = [normalizeRuleSet({ id: 'set-default', name: '默认规则集', rules: legacyRules }, 0, ruleNormalizeOptions)];
         activeRuleSetId = ruleSets[0].id;
     }
     let activeSet = ruleSets.find((set) => set.id === activeRuleSetId);
@@ -487,6 +571,7 @@ export function normalizeAdapterSettings(raw) {
         version: SETTINGS_VERSION,
         fixedPromptDefaultsVersion: FIXED_PROMPT_DEFAULTS_VERSION,
         animaTagPromptMigrationVersion: ANIMA_TAG_PROMPT_MIGRATION_VERSION,
+        ruleLanguagePolicyVersion: RULE_LANGUAGE_POLICY_VERSION,
         enabled: input.enabled === true || input.enabled === 'true',
         autoGenerate: input.autoGenerate !== false && input.autoGenerate !== 'false',
         showDecisionPanel: input.showDecisionPanel !== false && input.showDecisionPanel !== 'false',
@@ -908,19 +993,24 @@ export function cleanLlmOutput(raw) {
 }
 
 /**
- * Whether a rule's promptRule explicitly demands English output without an
- * in-image original-language text exception. Rules that ask for English but
- * mention 画面文字 / 原文文字 (e.g. Qwen poster typography) are exempt so the
- * text that must be rendered on the image may stay in its original script.
+ * Output language is an explicit rule setting (`outputLanguage`: auto / zh /
+ * en), never inferred from promptRule at runtime. Legacy migration and old
+ * rule-set import may fill it once via inferOutputLanguageFromPromptRule().
  */
 export function ruleRequiresEnglishOnly(rule) {
-    const promptRule = String(rule?.promptRule || '');
-    if (!promptRule.includes('英文')) return false;
-    if (/画面文字|原文文字|原文/.test(promptRule)) return false;
-    return true;
+    return getRuleOutputLanguage(rule) === 'en' && !ruleAllowsOriginalText(rule);
 }
 
-const CJK_SCRIPT_PATTERN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const CJK_SCRIPT_SOURCE = '\\u3040-\\u30ff\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\uac00-\\ud7af';
+const CJK_SCRIPT_GLOBAL = new RegExp(`[${CJK_SCRIPT_SOURCE}]`, 'g');
+const HAN_SCRIPT_GLOBAL = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g;
+const LATIN_WORD_GLOBAL = /[A-Za-z]+/g;
+const LATIN_LETTER_GLOBAL = /[A-Za-z]/g;
+
+function countMatches(text, pattern) {
+    const matches = String(text ?? '').match(pattern);
+    return matches ? matches.length : 0;
+}
 
 export function validateGeneratedPrompt(prompt, rule = null) {
     const text = String(prompt ?? '').trim();
@@ -933,8 +1023,39 @@ export function validateGeneratedPrompt(prompt, rule = null) {
     if (text.includes('```') || text.includes('${')) {
         return { ok: false, error: 'LLM 输出包含代码块或未展开的槽位调用串，已拒绝' };
     }
-    if (rule && ruleRequiresEnglishOnly(rule) && CJK_SCRIPT_PATTERN.test(text)) {
-        return { ok: false, error: '规则要求输出英文提示词/标签，但结果包含中文、日文等 CJK 字符，已拒绝' };
+    if (rule) {
+        const outputLanguage = getRuleOutputLanguage(rule);
+        const ruleLabel = String(rule.name || rule.id || '').trim();
+        const prefix = ruleLabel ? `规则「${ruleLabel}」` : '规则';
+        if (outputLanguage === 'zh') {
+            const hanCount = countMatches(text, HAN_SCRIPT_GLOBAL);
+            const latinWordCount = countMatches(text, LATIN_WORD_GLOBAL);
+            if (hanCount < 8 || hanCount < latinWordCount * 2) {
+                return {
+                    ok: false,
+                    error: `${prefix}要求输出中文提示词，但结果中文不足或英文占比过高（汉字 ${hanCount}，英文词 ${latinWordCount}），已拒绝`,
+                };
+            }
+        } else if (outputLanguage === 'en') {
+            const cjkCount = countMatches(text, CJK_SCRIPT_GLOBAL);
+            const latinLetterCount = countMatches(text, LATIN_LETTER_GLOBAL);
+            if (cjkCount > 0) {
+                if (!ruleAllowsOriginalText(rule)) {
+                    return { ok: false, error: `${prefix}要求输出英文提示词/标签，但结果包含中文、日文等 CJK 字符，已拒绝` };
+                }
+                if (latinLetterCount < 8) {
+                    return { ok: false, error: `${prefix}要求输出英文提示词/标签，但结果不含足够的英文字母，已拒绝` };
+                }
+                if (latinLetterCount < cjkCount) {
+                    return {
+                        ok: false,
+                        error: `${prefix}要求以英文提示词为主（仅允许保留画面原文），但结果 CJK 字符过多（拉丁字母 ${latinLetterCount}，CJK ${cjkCount}），已拒绝`,
+                    };
+                }
+            } else if (latinLetterCount < 8) {
+                return { ok: false, error: `${prefix}要求输出英文提示词/标签，但结果不含足够的英文字母，已拒绝` };
+            }
+        }
     }
     return { ok: true, prompt: text };
 }
@@ -965,6 +1086,8 @@ export function makeCacheKey({ chatId, messageId, blockIndex, rule, imgthink }) 
         ruleId: rule?.id || '',
         targetProfile: rule?.targetProfile || '',
         promptRule: rule?.promptRule || '',
+        outputLanguage: getRuleOutputLanguage(rule),
+        allowOriginalText: ruleAllowsOriginalText(rule),
         imgthink: String(imgthink ?? ''),
     }));
 }
